@@ -40,6 +40,7 @@ from cf_module.config import (
 )
 from cf_module.data.assumptions import AssumptionLoader, AssumptionSet
 from cf_module.data.model_point import ModelPointSet, load_model_points
+from cf_module.data.pre_resolve import PreResolvedRates, pre_resolve_all
 from cf_module.io.reader import DataReader
 from cf_module.io.writer import DataWriter
 from cf_module.output.ifrs17 import calc_ifrs17, ifrs17_to_df
@@ -312,15 +313,28 @@ def run_full_pipeline(
                 mp=mp,
             )
 
+    # 2.5. 가정 사전 해석 (배치 병렬 처리 활성화)
+    pre_resolved = None
+    if reader_instance is not None and assumptions.mortality.raw_val is not None:
+        pre_resolved = pre_resolve_all(mp, assumptions, reader_instance, config)
+
     # 3. 프로젝션 실행
     logger.info(f"프로젝션 실행: {mp.n_points}건")
 
     if mp.n_points <= config.batch.chunk_size:
-        result = run_projection(mp, assumptions, config, reader=reader_instance)
+        result = run_projection(
+            mp, assumptions, config,
+            reader=reader_instance, pre_resolved=pre_resolved,
+        )
         summary_df = result_to_summary_df(result)
     else:
-        summary_df = run_batch_projection(mp, assumptions, config)
-        result = run_projection(mp, assumptions, config, reader=reader_instance)
+        summary_df = run_batch_projection(
+            mp, assumptions, config, pre_resolved=pre_resolved,
+        )
+        result = run_projection(
+            mp, assumptions, config,
+            reader=reader_instance, pre_resolved=pre_resolved,
+        )
 
     # 4. 산출물 생성 (선택된 타겟만)
     writer = DataWriter(config.output)

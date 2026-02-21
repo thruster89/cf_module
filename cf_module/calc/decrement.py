@@ -21,6 +21,7 @@ from cf_module.calc.timing import TimingResult
 from cf_module.config import CFConfig, ScenarioConfig
 from cf_module.data.assumptions import AssumptionSet, MortalityTable, SkewTable, LapseTable
 from cf_module.data.model_point import ModelPointSet
+from cf_module.data.pre_resolve import PreResolvedRates
 
 MONTHS_IN_YEAR = 12
 
@@ -70,8 +71,14 @@ def build_decrement(
     scenario: ScenarioConfig,
     reader=None,
     config: Optional[CFConfig] = None,
+    pre_resolved: Optional[PreResolvedRates] = None,
 ) -> DecrementResult:
     """탈퇴율을 산출한다.
+
+    3가지 모드:
+    1. pre_resolved 모드: 사전 해석된 비율 사용 (벡터화, 병렬 가능)
+    2. DB 모드: reader를 통한 실시간 키 빌드 (순차 전용)
+    3. stub 모드: 범용 매핑 (DB 미사용 시 fallback)
 
     Args:
         mp: Model Point
@@ -80,6 +87,7 @@ def build_decrement(
         scenario: 시나리오 설정 (충격 배수 등)
         reader: DataReader (DB 모드에서 키 빌더 사용 시)
         config: CFConfig (DB 모드에서 키 빌더 사용 시)
+        pre_resolved: 사전 해석된 비율 (벡터화 모드)
 
     Returns:
         DecrementResult
@@ -96,18 +104,25 @@ def build_decrement(
             d_death=empty, d_lapse=empty, d_survive=empty,
         )
 
+    has_raw_mortality = (
+        assumptions.mortality.raw_val is not None
+        and config is not None
+    )
+    use_pre_resolved = pre_resolved is not None and has_raw_mortality
     use_db_mode = (
         reader is not None
-        and config is not None
-        and assumptions.mortality.raw_val is not None
+        and has_raw_mortality
+        and not use_pre_resolved
     )
 
     # -- 사망률 매핑 --
     qx_raw_by_risk = None
     qx_be_annual_by_risk = None
-    if use_db_mode:
+    if use_pre_resolved or use_db_mode:
+        beprd_override = pre_resolved.beprd_rates if use_pre_resolved else None
         qx_monthly, qx_be_by_risk, rsk_rt_cd_arr, mm_trf_arr, qx_raw_by_risk, qx_be_annual_by_risk = _map_mortality_db(
-            mp, timing, assumptions, reader, config
+            mp, timing, assumptions, reader, config,
+            beprd_override=beprd_override,
         )
         qx_annual = np.tile(np.sum(qx_be_annual_by_risk, axis=1), (n, 1))
     else:
@@ -118,7 +133,9 @@ def build_decrement(
         mm_trf_arr = None
 
     # -- 해약률 매핑 --
-    if use_db_mode:
+    if pre_resolved is not None:
+        wx_annual = _map_lapse_vectorized(mp, timing, pre_resolved)
+    elif use_db_mode:
         wx_annual = _map_lapse_db(mp, timing, assumptions, reader, config)
     else:
         wx_annual = _map_lapse(mp, timing, assumptions.lapse, assumptions.skew, scenario)
@@ -126,14 +143,15 @@ def build_decrement(
 
     # -- 스큐 매핑 --
     skew_arr = None
-    if use_db_mode:
+    if pre_resolved is not None:
+        skew_arr = _map_skew_vectorized(mp, timing, pre_resolved)
+    elif use_db_mode:
         skew_arr = _map_skew_db(mp, timing, assumptions, reader, config)
 
     # 시나리오 배수 적용
-    if not use_db_mode:
-        pass  # 이미 _map_mortality에서 적용
-    else:
+    if use_pre_resolved or use_db_mode:
         qx_monthly *= scenario.mortality_multiplier
+    # stub 모드는 이미 _map_mortality에서 적용
 
     wx_monthly *= scenario.lapse_multiplier
 
@@ -191,6 +209,7 @@ def _map_mortality_db(
     assumptions: AssumptionSet,
     reader,
     config: CFConfig,
+    beprd_override: Optional[np.ndarray] = None,
 ):
     """실제 DB 키 매칭 기반 위험률 매핑 (qx_read.py + qx_rate_table.py 로직)
 
@@ -230,9 +249,16 @@ def _map_mortality_db(
 
     # 3. BEPRD_DEFRY_RT 매핑
     rsk_rt_cd_list = mortality.rsk_rt_cd
-    beprd = _get_beprd_for_risks(
-        mp, assumptions, reader, config, rsk_rt_cd_list, duration_values, i
-    )
+    if beprd_override is not None:
+        # 사전 해석된 BEPRD 사용: duration 인덱싱만 수행
+        dur_idx = np.clip(duration_values - 1, 0, beprd_override.shape[1] - 1)
+        beprd = beprd_override[:, dur_idx].T  # (n_steps, n_risks)
+    elif reader is not None:
+        beprd = _get_beprd_for_risks(
+            mp, assumptions, reader, config, rsk_rt_cd_list, duration_values, i
+        )
+    else:
+        beprd = np.ones((len(duration_values), len(rsk_rt_cd_list)), dtype=np.float64)
     # beprd: (n_steps, n_risks) 또는 ones
 
     # 4. rsk_rt_be = rsk_rt * BEPRD_DEFRY_RT
@@ -529,3 +555,87 @@ def _map_lapse(
 
     wx *= scenario.lapse_multiplier
     return np.clip(wx, 0.0, 1.0)
+
+
+# =========================================================================
+# 벡터화 모드: PreResolvedRates 기반 (Python 루프 없음)
+# =========================================================================
+
+def _map_lapse_vectorized(
+    mp: ModelPointSet,
+    timing: TimingResult,
+    pre_resolved: PreResolvedRates,
+) -> np.ndarray:
+    """벡터화된 해약률 매핑 (Python 루프 없음)
+
+    pre_resolved.lapse_pay:  (n_points, max_dur)
+    pre_resolved.lapse_npay: (n_points, max_dur)
+
+    Returns:
+        wx_annual: (n_points, n_steps)
+    """
+    n = mp.n_points
+    s = timing.n_steps
+    max_dur = pre_resolved.n_lapse_dur_cols
+
+    if max_dur == 0:
+        return np.zeros((n, s), dtype=np.float64)
+
+    dur = timing.duration_years  # (n, s)
+    pterm = mp.pterm[:, np.newaxis]  # (n, 1)
+    in_force = timing.is_in_force  # (n, s)
+
+    dur_safe = np.maximum(dur, 1)
+
+    # 납입기간 / 납입후 마스크
+    pay_mask = (dur_safe <= pterm) & in_force
+    npay_mask = (dur_safe > pterm) & in_force
+
+    # Duration 인덱스
+    pay_idx = np.clip(dur_safe - 1, 0, max_dur - 1).astype(np.intp)
+    npay_idx = np.clip(dur_safe - pterm - 1, 0, max_dur - 1).astype(np.intp)
+
+    # Fancy indexing: 각 MP의 rate를 직접 인덱싱
+    row_idx = np.arange(n)[:, np.newaxis]  # (n, 1) → broadcasts to (n, s)
+
+    wx = np.zeros((n, s), dtype=np.float64)
+    wx = np.where(pay_mask, pre_resolved.lapse_pay[row_idx, pay_idx], wx)
+    wx = np.where(npay_mask, pre_resolved.lapse_npay[row_idx, npay_idx], wx)
+
+    return wx
+
+
+def _map_skew_vectorized(
+    mp: ModelPointSet,
+    timing: TimingResult,
+    pre_resolved: PreResolvedRates,
+) -> np.ndarray:
+    """벡터화된 스큐 매핑 (Python 루프 없음)
+
+    pre_resolved.skew_vals: (n_points, 24)
+
+    Returns:
+        skew: (n_points, n_steps)
+    """
+    n = mp.n_points
+    s = timing.n_steps
+    default_val = 1.0 / 12.0
+
+    dm = timing.duration_months  # (n, s)
+    in_force = timing.is_in_force  # (n, s)
+
+    dm_safe = np.clip(dm, 1, 9999).astype(np.intp)
+    dm_idx = np.clip(dm_safe - 1, 0, 23)  # 24개월 한도
+
+    within_24 = in_force & (dm >= 1) & (dm <= 24)
+
+    row_idx = np.arange(n)[:, np.newaxis]  # (n, 1)
+
+    skew_result = np.full((n, s), default_val, dtype=np.float64)
+    skew_result = np.where(
+        within_24,
+        pre_resolved.skew_vals[row_idx, dm_idx],
+        skew_result,
+    )
+
+    return skew_result

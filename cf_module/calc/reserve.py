@@ -91,7 +91,11 @@ def calc_reserve(
         )
 
     # -- V: 연도별 → 시점별 매핑 --
-    v_mapped = _map_yearly_to_steps(reserve_table.v_end, timing.duration_years)
+    v_end = reserve_table.v_end
+    if v_end.shape[0] != n:
+        # 배치 청크 모드: v_end가 전체 MP 크기일 때 방어 처리
+        v_end = np.zeros((n, reserve_table.max_years), dtype=np.float64)
+    v_mapped = _map_yearly_to_steps(v_end, timing.duration_years)
 
     # -- 해약공제액: (n_points,) → (n_points, n_steps) 브로드캐스트 --
     deductible_2d = mp.deductible[:, np.newaxis] * np.ones((1, s), dtype=np.float64)

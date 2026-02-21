@@ -23,6 +23,7 @@ from cf_module.calc.timing import TimingResult, build_timing, to_yearly
 from cf_module.config import CFConfig
 from cf_module.data.assumptions import AssumptionSet
 from cf_module.data.model_point import ModelPointSet
+from cf_module.data.pre_resolve import PreResolvedRates
 from cf_module.io.reader import DataReader
 from cf_module.utils.logger import get_logger
 
@@ -72,6 +73,7 @@ def run_projection(
     assumptions: AssumptionSet,
     config: CFConfig,
     reader: Optional[DataReader] = None,
+    pre_resolved: Optional[PreResolvedRates] = None,
 ) -> ProjectionResult:
     """단일 청크에 대해 프로젝션을 실행한다.
 
@@ -89,6 +91,7 @@ def run_projection(
         assumptions: 가정 데이터
         config: 전역 설정
         reader: DataReader (DB 모드에서 키 빌더 사용 시)
+        pre_resolved: 사전 해석된 가정 비율 (벡터화 모드)
 
     Returns:
         ProjectionResult
@@ -107,6 +110,7 @@ def run_projection(
     decrement = build_decrement(
         mp, timing, assumptions, config.scenario,
         reader=reader, config=config,
+        pre_resolved=pre_resolved,
     )
 
     # 3. 보험료 CF
