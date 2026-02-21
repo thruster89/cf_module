@@ -263,7 +263,11 @@ class DataReader:
         return pd.read_sql_query(query, conn, params=params)
 
     def _execute_duckdb(self, query: str, params: tuple) -> pd.DataFrame:
-        """DuckDB 네이티브 쿼리 실행 (커넥션 캐싱)"""
+        """DuckDB 네이티브 쿼리 실행 (커넥션 캐싱)
+
+        fetchnumpy() → pd.DataFrame(): pandas 블록 통합(consolidation) 생략으로
+        wide 테이블(60+ 컬럼) 로딩 성능이 향상된다.
+        """
         conn = self._get_conn_duckdb()
         result = conn.execute(query, list(params))
-        return result.fetchdf()
+        return pd.DataFrame(result.fetchnumpy())
