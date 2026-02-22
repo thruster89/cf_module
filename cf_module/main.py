@@ -45,7 +45,7 @@ from cf_module.io.reader import DataReader
 from cf_module.io.writer import DataWriter
 from cf_module.output.ifrs17 import calc_ifrs17, ifrs17_to_df
 from cf_module.output.kics import calc_kics, kics_to_df
-from cf_module.output.pricing import calc_pricing, pricing_to_df
+from cf_module.output.pricing import calc_pricing, pricing_to_df, pricing_yearly_pv_to_df
 from cf_module.projection.batch import run_batch_projection
 from cf_module.projection.projector import (
     result_to_summary_df,
@@ -387,6 +387,13 @@ def run_full_pipeline(
         writer.write(pricing_df, "pricing_result")
         output["pricing"] = pricing_df
         output["pricing_result"] = pricing_result
+
+        # 연도별 PV 출력
+        if pricing_result.max_year > 0:
+            yearly_pv_df = pricing_yearly_pv_to_df(pricing_result, mp.mp_ids)
+            writer.write(yearly_pv_df, "pricing_yearly_pv")
+            output["pricing_yearly_pv"] = yearly_pv_df
+            logger.info(f"Pricing yearly PV 출력 완료: {pricing_result.max_year}년")
 
     # 5. 완료
     elapsed = time.time() - start_time

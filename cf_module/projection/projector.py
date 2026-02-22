@@ -14,7 +14,7 @@ import pandas as pd
 from typing import Optional
 
 from cf_module.calc.benefit import BenefitCF, calc_benefit_cf
-from cf_module.calc.decrement import DecrementResult, build_decrement
+from cf_module.calc.decrement import DecrementResult, build_decrement, build_pricing_decrement
 from cf_module.calc.discount import DiscountResult, build_discount, calc_present_value
 from cf_module.calc.expense import ExpenseCF, calc_expense_cf
 from cf_module.calc.premium import PremiumCF, calc_premium_cf
@@ -107,11 +107,17 @@ def run_projection(
     logger.info(f"시간축 생성 완료: {timing.n_steps}시점")
 
     # 2. 탈퇴율 산출
-    decrement = build_decrement(
-        mp, timing, assumptions, config.scenario,
-        reader=reader, config=config,
-        pre_resolved=pre_resolved,
-    )
+    if config.is_pricing_only:
+        decrement = build_pricing_decrement(
+            mp, timing, assumptions, config.scenario,
+            reader=reader, config=config,
+        )
+    else:
+        decrement = build_decrement(
+            mp, timing, assumptions, config.scenario,
+            reader=reader, config=config,
+            pre_resolved=pre_resolved,
+        )
 
     # 3. 보험료 CF
     premium = calc_premium_cf(mp, timing, decrement)

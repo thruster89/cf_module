@@ -104,6 +104,47 @@ def calc_present_value(
     return np.sum(cashflow * discount_factor, axis=1)
 
 
+def calc_present_value_yearly(
+    cashflow: np.ndarray,
+    discount_factor: np.ndarray,
+    duration_years: np.ndarray,
+    is_in_force: np.ndarray,
+    max_year: int | None = None,
+) -> np.ndarray:
+    """연도별 현가(Yearly PV)를 산출한다.
+
+    각 연도에 해당하는 시점들의 (CF × 할인계수) 합계를 연도별로 반환한다.
+    월별 시간축 기준: 12개 시점씩 묶어서 합산.
+    연별 시간축 기준: 1시점 = 1년.
+
+    Args:
+        cashflow: CF 배열 (n_points, n_steps)
+        discount_factor: 할인계수 (n_points, n_steps)
+        duration_years: 경과연수 (n_points, n_steps)
+        is_in_force: 보험기간 내 여부 (n_points, n_steps)
+        max_year: 최대 연수. None이면 duration_years 최대값 사용.
+
+    Returns:
+        pv_yearly: (n_points, max_year) 연도별 현가
+    """
+    n_points, n_steps = cashflow.shape
+    pv_step = cashflow * discount_factor * is_in_force  # (n_points, n_steps)
+
+    if max_year is None:
+        max_year = int(np.max(duration_years)) if n_steps > 0 else 0
+
+    if max_year == 0:
+        return np.zeros((n_points, 0), dtype=np.float64)
+
+    pv_yearly = np.zeros((n_points, max_year), dtype=np.float64)
+
+    for yr in range(1, max_year + 1):
+        mask = duration_years == yr  # (n_points, n_steps)
+        pv_yearly[:, yr - 1] = np.sum(pv_step * mask, axis=1)
+
+    return pv_yearly
+
+
 def _annual_to_monthly_rate(annual_rate: float | np.ndarray) -> float | np.ndarray:
     """연금리를 월금리로 변환한다. (1+i)^(1/12) - 1"""
     return np.power(1.0 + annual_rate, 1.0 / MONTHS_IN_YEAR) - 1.0

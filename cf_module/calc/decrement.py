@@ -194,6 +194,122 @@ def build_decrement(
     )
 
 
+def build_pricing_decrement(
+    mp: ModelPointSet,
+    timing: TimingResult,
+    assumptions: AssumptionSet,
+    scenario: ScenarioConfig,
+    reader=None,
+    config: Optional[CFConfig] = None,
+    pre_resolved: Optional[PreResolvedRates] = None,
+    pricing_lapse: Optional[np.ndarray] = None,
+) -> DecrementResult:
+    """Pricing 전용 탈퇴율을 산출한다.
+
+    예정위험률(IR_)만 사용하며, BEPRD(IA_)/스큐(IA_)는 사용하지 않는다.
+    - 사망률: IR_ 기반 원수위험률 (BEPRD 미적용)
+    - 해약률: pricing_lapse가 주어지면 예정해지율 사용, 없으면 0
+    - 스큐: 없음
+
+    Args:
+        mp: Model Point
+        timing: 시간축
+        assumptions: 가정 데이터
+        scenario: 시나리오 설정
+        reader: DataReader (DB 모드)
+        config: CFConfig
+        pre_resolved: 사전 해석된 비율 (사용하지 않음, 인터페이스 호환용)
+        pricing_lapse: 예정해지율 (n_points, n_steps). 상품유형별 예정해지율.
+                       None이면 해약률=0.
+
+    Returns:
+        DecrementResult
+    """
+    n = mp.n_points
+    s = timing.n_steps
+
+    if s == 0:
+        empty = np.zeros((n, 0), dtype=np.float64)
+        return DecrementResult(
+            qx_annual=empty, qx_monthly=empty,
+            wx_annual=empty, wx_monthly=empty,
+            dx_monthly=empty, tpx=empty,
+            d_death=empty, d_lapse=empty, d_survive=empty,
+        )
+
+    has_raw_mortality = (
+        assumptions.mortality.raw_val is not None
+        and config is not None
+    )
+
+    # -- 사망률 매핑 (IR_ 기반, BEPRD 미적용) --
+    qx_raw_by_risk = None
+    qx_be_annual_by_risk = None
+    if has_raw_mortality:
+        qx_monthly, qx_be_by_risk, rsk_rt_cd_arr, mm_trf_arr, qx_raw_by_risk, qx_be_annual_by_risk = _map_mortality_db(
+            mp, timing, assumptions, reader, config,
+            beprd_override=None,
+            skip_beprd=True,
+        )
+        qx_annual = np.tile(np.sum(qx_be_annual_by_risk, axis=1), (n, 1))
+    else:
+        qx_annual = _map_mortality(mp, timing, assumptions.mortality, scenario)
+        qx_monthly = _annual_to_monthly(qx_annual)
+        qx_be_by_risk = None
+        rsk_rt_cd_arr = None
+        mm_trf_arr = None
+
+    # 시나리오 배수 적용
+    if has_raw_mortality:
+        qx_monthly *= scenario.mortality_multiplier
+
+    # 보험기간 외 마스킹
+    qx_monthly = np.where(timing.is_in_force, qx_monthly, 0.0)
+
+    # -- 해약률: 예정해지율이 주어지면 사용, 없으면 0 --
+    if pricing_lapse is not None:
+        wx_annual = pricing_lapse
+        wx_monthly = _annual_to_monthly(wx_annual)
+        wx_monthly = np.where(timing.is_in_force, wx_monthly, 0.0)
+        wx_monthly *= scenario.lapse_multiplier
+    else:
+        wx_annual = np.zeros((n, s), dtype=np.float64)
+        wx_monthly = np.zeros((n, s), dtype=np.float64)
+
+    # -- 총 탈퇴율 --
+    dx_monthly = 1.0 - (1.0 - qx_monthly) * (1.0 - wx_monthly)
+    dx_monthly = np.clip(dx_monthly, 0.0, 1.0)
+
+    # -- 생존확률: tpx[t] = prod(1 - dx[0:t]) --
+    survive_monthly = 1.0 - dx_monthly
+    tpx = np.ones((n, s), dtype=np.float64)
+    if s > 1:
+        tpx[:, 1:] = np.cumprod(survive_monthly[:, :-1], axis=1)
+
+    # -- 탈퇴자 비율 --
+    d_death = tpx * qx_monthly
+    d_lapse = tpx * (1.0 - qx_monthly) * wx_monthly
+    d_survive = tpx * survive_monthly
+
+    return DecrementResult(
+        qx_annual=qx_annual,
+        qx_monthly=qx_monthly,
+        wx_annual=wx_annual,
+        wx_monthly=wx_monthly,
+        dx_monthly=dx_monthly,
+        tpx=tpx,
+        d_death=d_death,
+        d_lapse=d_lapse,
+        d_survive=d_survive,
+        qx_be_by_risk=qx_be_by_risk,
+        rsk_rt_cd=rsk_rt_cd_arr,
+        mm_trf_way_cd=mm_trf_arr,
+        skew=None,
+        qx_raw_by_risk=qx_raw_by_risk,
+        qx_be_annual_by_risk=qx_be_annual_by_risk,
+    )
+
+
 def _annual_to_monthly(annual_rate: np.ndarray) -> np.ndarray:
     """연율을 월율로 변환한다. 1 - (1 - q)^(1/12)"""
     return 1.0 - np.power(np.maximum(1.0 - annual_rate, 0.0), 1.0 / MONTHS_IN_YEAR)
@@ -210,6 +326,7 @@ def _map_mortality_db(
     reader,
     config: CFConfig,
     beprd_override: Optional[np.ndarray] = None,
+    skip_beprd: bool = False,
 ):
     """실제 DB 키 매칭 기반 위험률 매핑 (qx_read.py + qx_rate_table.py 로직)
 
@@ -249,7 +366,10 @@ def _map_mortality_db(
 
     # 3. BEPRD_DEFRY_RT 매핑
     rsk_rt_cd_list = mortality.rsk_rt_cd
-    if beprd_override is not None:
+    if skip_beprd:
+        # Pricing 모드: BEPRD 미적용, 원수위험률 그대로 사용
+        beprd = np.ones((len(duration_values), len(rsk_rt_cd_list)), dtype=np.float64)
+    elif beprd_override is not None:
         # 사전 해석된 BEPRD 사용: duration 인덱싱만 수행
         dur_idx = np.clip(duration_values - 1, 0, beprd_override.shape[1] - 1)
         beprd = beprd_override[:, dur_idx].T  # (n_steps, n_risks)
