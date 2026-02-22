@@ -72,13 +72,23 @@ def build_decrement(
     reader=None,
     config: Optional[CFConfig] = None,
     pre_resolved: Optional[PreResolvedRates] = None,
+    pricing_lapse: Optional[np.ndarray] = None,
 ) -> DecrementResult:
     """탈퇴율을 산출한다.
 
-    3가지 모드:
-    1. pre_resolved 모드: 사전 해석된 비율 사용 (벡터화, 병렬 가능)
-    2. DB 모드: reader를 통한 실시간 키 빌드 (순차 전용)
-    3. stub 모드: 범용 매핑 (DB 미사용 시 fallback)
+    yearly base → 필요시 월변환 → 필요시 가정(IA_) 적용
+
+    1단계: IR_ 기반 예정위험률(qx) 산출 (yearly base)
+    2단계: 필요시 월변환
+    3단계: 필요시 가정 적용 (skip_assumptions=False일 때만)
+       - BEPRD(IA_) 적용
+       - 해약률(IA_) 매핑
+       - 스큐(IA_) 매핑
+
+    skip_assumptions=True (pricing 모드)일 때:
+       - BEPRD 미적용 (원수위험률 그대로)
+       - 해약률: pricing_lapse가 주어지면 예정해지율 사용, 없으면 0
+       - 스큐: 없음
 
     Args:
         mp: Model Point
@@ -88,12 +98,14 @@ def build_decrement(
         reader: DataReader (DB 모드에서 키 빌더 사용 시)
         config: CFConfig (DB 모드에서 키 빌더 사용 시)
         pre_resolved: 사전 해석된 비율 (벡터화 모드)
+        pricing_lapse: 예정해지율 (n_points, n_steps). skip_assumptions=True일 때 사용.
 
     Returns:
         DecrementResult
     """
     n = mp.n_points
     s = timing.n_steps
+    skip = config is not None and config.skip_assumptions
 
     if s == 0:
         empty = np.zeros((n, 0), dtype=np.float64)
@@ -108,14 +120,18 @@ def build_decrement(
         assumptions.mortality.raw_val is not None
         and config is not None
     )
-    use_pre_resolved = pre_resolved is not None and has_raw_mortality
+    use_pre_resolved = pre_resolved is not None and has_raw_mortality and not skip
     use_db_mode = (
         reader is not None
         and has_raw_mortality
         and not use_pre_resolved
     )
 
-    # -- 사망률 매핑 --
+    # ---------------------------------------------------------------
+    # 1단계: 사망률 매핑 (IR_ 기반 yearly base)
+    #   skip=True  → BEPRD 미적용 (원수위험률)
+    #   skip=False → BEPRD 적용 (BE 위험률)
+    # ---------------------------------------------------------------
     qx_raw_by_risk = None
     qx_be_annual_by_risk = None
     if use_pre_resolved or use_db_mode:
@@ -123,6 +139,7 @@ def build_decrement(
         qx_monthly, qx_be_by_risk, rsk_rt_cd_arr, mm_trf_arr, qx_raw_by_risk, qx_be_annual_by_risk = _map_mortality_db(
             mp, timing, assumptions, reader, config,
             beprd_override=beprd_override,
+            skip_beprd=skip,
         )
         qx_annual = np.tile(np.sum(qx_be_annual_by_risk, axis=1), (n, 1))
     else:
@@ -132,23 +149,32 @@ def build_decrement(
         rsk_rt_cd_arr = None
         mm_trf_arr = None
 
-    # -- 해약률 매핑 --
-    if pre_resolved is not None:
-        wx_annual = _map_lapse_vectorized(mp, timing, pre_resolved)
-    elif use_db_mode:
-        wx_annual = _map_lapse_db(mp, timing, assumptions, reader, config)
-    else:
-        wx_annual = _map_lapse(mp, timing, assumptions.lapse, assumptions.skew, scenario)
-    wx_monthly = _annual_to_monthly(wx_annual)
-
-    # -- 스큐 매핑 --
+    # ---------------------------------------------------------------
+    # 2단계: 해약률/스큐 매핑
+    #   skip=True  → 해약률=pricing_lapse(또는 0), 스큐=없음
+    #   skip=False → IA_ 기반 해약률/스큐 매핑
+    # ---------------------------------------------------------------
     skew_arr = None
-    if pre_resolved is not None:
+    if skip:
+        # pricing 모드: 예정해지율 또는 0
+        if pricing_lapse is not None:
+            wx_annual = pricing_lapse
+        else:
+            wx_annual = np.zeros((n, s), dtype=np.float64)
+    elif pre_resolved is not None:
+        wx_annual = _map_lapse_vectorized(mp, timing, pre_resolved)
         skew_arr = _map_skew_vectorized(mp, timing, pre_resolved)
     elif use_db_mode:
+        wx_annual = _map_lapse_db(mp, timing, assumptions, reader, config)
         skew_arr = _map_skew_db(mp, timing, assumptions, reader, config)
+    else:
+        wx_annual = _map_lapse(mp, timing, assumptions.lapse, assumptions.skew, scenario)
 
-    # 시나리오 배수 적용
+    wx_monthly = _annual_to_monthly(wx_annual)
+
+    # ---------------------------------------------------------------
+    # 3단계: 시나리오 배수 적용 → 마스킹 → 합산 → tpx/탈퇴자
+    # ---------------------------------------------------------------
     if use_pre_resolved or use_db_mode:
         qx_monthly *= scenario.mortality_multiplier
     # stub 모드는 이미 _map_mortality에서 적용
@@ -165,7 +191,6 @@ def build_decrement(
 
     # -- 생존확률: tpx[t] = prod(1 - dx[0:t]) --
     survive_monthly = 1.0 - dx_monthly
-    # tpx[t]는 t시점 초(BOT) 생존확률 → t=0은 1.0
     tpx = np.ones((n, s), dtype=np.float64)
     if s > 1:
         tpx[:, 1:] = np.cumprod(survive_monthly[:, :-1], axis=1)
@@ -189,122 +214,6 @@ def build_decrement(
         rsk_rt_cd=rsk_rt_cd_arr,
         mm_trf_way_cd=mm_trf_arr,
         skew=skew_arr,
-        qx_raw_by_risk=qx_raw_by_risk,
-        qx_be_annual_by_risk=qx_be_annual_by_risk,
-    )
-
-
-def build_pricing_decrement(
-    mp: ModelPointSet,
-    timing: TimingResult,
-    assumptions: AssumptionSet,
-    scenario: ScenarioConfig,
-    reader=None,
-    config: Optional[CFConfig] = None,
-    pre_resolved: Optional[PreResolvedRates] = None,
-    pricing_lapse: Optional[np.ndarray] = None,
-) -> DecrementResult:
-    """Pricing 전용 탈퇴율을 산출한다.
-
-    예정위험률(IR_)만 사용하며, BEPRD(IA_)/스큐(IA_)는 사용하지 않는다.
-    - 사망률: IR_ 기반 원수위험률 (BEPRD 미적용)
-    - 해약률: pricing_lapse가 주어지면 예정해지율 사용, 없으면 0
-    - 스큐: 없음
-
-    Args:
-        mp: Model Point
-        timing: 시간축
-        assumptions: 가정 데이터
-        scenario: 시나리오 설정
-        reader: DataReader (DB 모드)
-        config: CFConfig
-        pre_resolved: 사전 해석된 비율 (사용하지 않음, 인터페이스 호환용)
-        pricing_lapse: 예정해지율 (n_points, n_steps). 상품유형별 예정해지율.
-                       None이면 해약률=0.
-
-    Returns:
-        DecrementResult
-    """
-    n = mp.n_points
-    s = timing.n_steps
-
-    if s == 0:
-        empty = np.zeros((n, 0), dtype=np.float64)
-        return DecrementResult(
-            qx_annual=empty, qx_monthly=empty,
-            wx_annual=empty, wx_monthly=empty,
-            dx_monthly=empty, tpx=empty,
-            d_death=empty, d_lapse=empty, d_survive=empty,
-        )
-
-    has_raw_mortality = (
-        assumptions.mortality.raw_val is not None
-        and config is not None
-    )
-
-    # -- 사망률 매핑 (IR_ 기반, BEPRD 미적용) --
-    qx_raw_by_risk = None
-    qx_be_annual_by_risk = None
-    if has_raw_mortality:
-        qx_monthly, qx_be_by_risk, rsk_rt_cd_arr, mm_trf_arr, qx_raw_by_risk, qx_be_annual_by_risk = _map_mortality_db(
-            mp, timing, assumptions, reader, config,
-            beprd_override=None,
-            skip_beprd=True,
-        )
-        qx_annual = np.tile(np.sum(qx_be_annual_by_risk, axis=1), (n, 1))
-    else:
-        qx_annual = _map_mortality(mp, timing, assumptions.mortality, scenario)
-        qx_monthly = _annual_to_monthly(qx_annual)
-        qx_be_by_risk = None
-        rsk_rt_cd_arr = None
-        mm_trf_arr = None
-
-    # 시나리오 배수 적용
-    if has_raw_mortality:
-        qx_monthly *= scenario.mortality_multiplier
-
-    # 보험기간 외 마스킹
-    qx_monthly = np.where(timing.is_in_force, qx_monthly, 0.0)
-
-    # -- 해약률: 예정해지율이 주어지면 사용, 없으면 0 --
-    if pricing_lapse is not None:
-        wx_annual = pricing_lapse
-        wx_monthly = _annual_to_monthly(wx_annual)
-        wx_monthly = np.where(timing.is_in_force, wx_monthly, 0.0)
-        wx_monthly *= scenario.lapse_multiplier
-    else:
-        wx_annual = np.zeros((n, s), dtype=np.float64)
-        wx_monthly = np.zeros((n, s), dtype=np.float64)
-
-    # -- 총 탈퇴율 --
-    dx_monthly = 1.0 - (1.0 - qx_monthly) * (1.0 - wx_monthly)
-    dx_monthly = np.clip(dx_monthly, 0.0, 1.0)
-
-    # -- 생존확률: tpx[t] = prod(1 - dx[0:t]) --
-    survive_monthly = 1.0 - dx_monthly
-    tpx = np.ones((n, s), dtype=np.float64)
-    if s > 1:
-        tpx[:, 1:] = np.cumprod(survive_monthly[:, :-1], axis=1)
-
-    # -- 탈퇴자 비율 --
-    d_death = tpx * qx_monthly
-    d_lapse = tpx * (1.0 - qx_monthly) * wx_monthly
-    d_survive = tpx * survive_monthly
-
-    return DecrementResult(
-        qx_annual=qx_annual,
-        qx_monthly=qx_monthly,
-        wx_annual=wx_annual,
-        wx_monthly=wx_monthly,
-        dx_monthly=dx_monthly,
-        tpx=tpx,
-        d_death=d_death,
-        d_lapse=d_lapse,
-        d_survive=d_survive,
-        qx_be_by_risk=qx_be_by_risk,
-        rsk_rt_cd=rsk_rt_cd_arr,
-        mm_trf_way_cd=mm_trf_arr,
-        skew=None,
         qx_raw_by_risk=qx_raw_by_risk,
         qx_be_annual_by_risk=qx_be_annual_by_risk,
     )
