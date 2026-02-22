@@ -5,4 +5,10 @@ __pycache__/
 output/
 *.db
 *.vdb
+*.duckdb
+*.duckdb.wal
 .env
+.claude/
+*.csv
+*.png
+duckdb_trans.py
