@@ -3,10 +3,14 @@ Model Point 로딩, 검증, 정규화
 
 보험 계약 정보를 읽어 프로젝션에 필요한 표준 컬럼 구조로 변환한다.
 수십만 건 Model Point를 numpy 배열로 관리한다.
+
+성능 최적화:
+- DuckDB fetch_numpy(): pandas 중간단계 없이 numpy 배열로 직접 로딩
+- DataFrame은 backward compat용으로 numpy dict에서 구축 (zero-copy)
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -127,64 +131,176 @@ def load_model_points(
     Returns:
         ModelPointSet
     """
-    # 데이터 로딩
+    # CSV 로딩 (pandas 경유)
     if csv_path:
         logger.info(f"CSV에서 MP 로딩: {csv_path}")
         df = reader.read_csv(csv_path)
+        df = _normalize_columns(df)
+        _validate(df)
+        df = _convert_types(df)
+        return _build_mp_from_df(df)
+
+    # DB 로딩: fetch_numpy()로 pandas 중간단계 제거
+    logger.info(f"DB에서 MP 로딩: {query_name}")
+    data = reader.fetch_numpy(query_name, params or ())
+    n_rows = len(next(iter(data.values()))) if data else 0
+    logger.info(f"로딩 완료: {n_rows}건")
+
+    # numpy dict 기반 처리
+    data = _normalize_numpy_keys(data)
+    _validate_numpy(data)
+    _convert_types_numpy(data)
+
+    return _build_mp_from_numpy(data)
+
+
+# ---------------------------------------------------------------------------
+# numpy dict 기반 처리 (DB 로딩 경로)
+# ---------------------------------------------------------------------------
+
+def _normalize_numpy_keys(data: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    """numpy dict의 키를 정규화한다."""
+    # CTR_DT (yyyymmdd) → CTR_YM (yyyymm)
+    if "CTR_DT" in data and "CTR_YM" not in data:
+        data["CTR_YM"] = _to_str_array(data["CTR_DT"]).astype("U6")
+
+    result = {}
+    already_mapped = set()
+    mapped_old_keys = set()
+
+    for old_name, new_name in COLUMN_MAPPING.items():
+        if old_name in data and new_name not in already_mapped:
+            result[new_name] = data[old_name]
+            already_mapped.add(new_name)
+            mapped_old_keys.add(old_name)
+
+    # 매핑되지 않은 키 보존 (ASSM_DIV_VAL, RSK_RT_DIV_VAL 등)
+    for k, v in data.items():
+        if k not in mapped_old_keys and k not in result:
+            result[k] = v
+
+    return result
+
+
+def _validate_numpy(data: Dict[str, np.ndarray]) -> None:
+    """필수 컬럼 존재 여부를 검증한다."""
+    missing = MP_REQUIRED_COLUMNS - set(data.keys())
+    if missing:
+        raise ValueError(f"필수 컬럼이 누락되었습니다: {missing}")
+
+    n = len(next(iter(data.values()))) if data else 0
+    if n == 0:
+        raise ValueError("Model Point가 비어 있습니다.")
+
+
+def _convert_types_numpy(data: Dict[str, np.ndarray]) -> None:
+    """numpy dict의 타입을 변환한다 (in-place)."""
+    for col in ["age_at_entry", "bterm", "pterm"]:
+        if col in data:
+            data[col] = _to_int32_safe(data[col])
+
+    for col in ["premium", "sum_assured"]:
+        if col in data:
+            data[col] = _to_float64_safe(data[col])
+
+
+def _build_mp_from_numpy(data: Dict[str, np.ndarray]) -> ModelPointSet:
+    """numpy dict로부터 ModelPointSet을 구축한다."""
+    n = len(data["mp_id"])
+
+    # deductible: optional
+    if "deductible" in data:
+        deductible = _to_float64_safe(data["deductible"])
     else:
-        logger.info(f"DB에서 MP 로딩: {query_name}")
-        df = reader.fetch_data(query_name, params or ())
+        deductible = np.zeros(n, dtype=np.float64)
 
-    logger.info(f"로딩 완료: {len(df)}건")
+    # optional 컬럼
+    cls_cd = data.get("cls_cd", np.full(n, ""))
+    cov_cd = data.get("cov_cd", np.full(n, ""))
+    clos_ym = data.get("clos_ym", np.full(n, ""))
 
-    # 컬럼명 정규화
-    df = _normalize_columns(df)
+    # ASSM_DIV_VAL1~15, RSK_RT_DIV_VAL1~10 추출
+    assm_div_vals = _extract_div_vals_numpy(data, ASSM_DIV_VAL_COLS, n)
+    rsk_rt_div_vals = _extract_div_vals_numpy(data, RSK_RT_DIV_VAL_COLS, n)
 
-    # 검증
-    _validate(df)
-
-    # 타입 변환
-    df = _convert_types(df)
-
-    # deductible: optional — 없으면 0으로 처리
-    if "deductible" in df.columns:
-        deductible = pd.to_numeric(df["deductible"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
-    else:
-        deductible = np.zeros(len(df), dtype=np.float64)
-
-    # cls_cd, cov_cd: optional
-    cls_cd = df["cls_cd"].to_numpy() if "cls_cd" in df.columns else np.full(len(df), "")
-    cov_cd = df["cov_cd"].to_numpy() if "cov_cd" in df.columns else np.full(len(df), "")
-
-    # clos_ym: optional
-    clos_ym_arr = df["clos_ym"].to_numpy() if "clos_ym" in df.columns else np.full(len(df), "")
-
-    # ASSM_DIV_VAL1~15 추출 (n_points, 15)
-    assm_div_vals = _extract_div_vals(df, ASSM_DIV_VAL_COLS)
-
-    # RSK_RT_DIV_VAL1~10 추출 (n_points, 10)
-    rsk_rt_div_vals = _extract_div_vals(df, RSK_RT_DIV_VAL_COLS)
+    # backward compat: DataFrame 구축 (numpy dict → DataFrame, zero-copy)
+    df = pd.DataFrame(data)
 
     return ModelPointSet(
         df=df,
-        n_points=len(df),
-        mp_ids=df["mp_id"].to_numpy(),
-        age_at_entry=df["age_at_entry"].to_numpy(dtype=np.int32),
-        bterm=df["bterm"].to_numpy(dtype=np.int32),
-        pterm=df["pterm"].to_numpy(dtype=np.int32),
-        premium=df["premium"].to_numpy(dtype=np.float64),
-        sum_assured=df["sum_assured"].to_numpy(dtype=np.float64),
-        sex_cd=df["sex_cd"].to_numpy(),
-        product_cd=df["product_cd"].to_numpy(),
-        ctr_ym=df["ctr_ym"].to_numpy(),
+        n_points=n,
+        mp_ids=data["mp_id"],
+        age_at_entry=data["age_at_entry"],
+        bterm=data["bterm"],
+        pterm=data["pterm"],
+        premium=data["premium"],
+        sum_assured=data["sum_assured"],
+        sex_cd=data["sex_cd"],
+        product_cd=data["product_cd"],
+        ctr_ym=data["ctr_ym"],
         deductible=deductible,
         cls_cd=cls_cd,
         cov_cd=cov_cd,
-        clos_ym=clos_ym_arr,
+        clos_ym=clos_ym,
         assm_div_vals=assm_div_vals,
         rsk_rt_div_vals=rsk_rt_div_vals,
     )
 
+
+# ---------------------------------------------------------------------------
+# numpy 유틸리티
+# ---------------------------------------------------------------------------
+
+def _to_str_array(arr: np.ndarray) -> np.ndarray:
+    """numpy 배열을 문자열 배열로 변환한다 (None → "")."""
+    if arr.dtype == object:
+        return np.where(arr == None, "", arr).astype(str)  # noqa: E711
+    return arr.astype(str)
+
+
+def _to_int32_safe(arr: np.ndarray) -> np.ndarray:
+    """안전하게 int32로 변환한다 (NaN/None → 0)."""
+    if arr.dtype.kind == 'f':
+        return np.nan_to_num(arr, nan=0.0).astype(np.int32)
+    if arr.dtype == object:
+        return np.nan_to_num(
+            pd.to_numeric(pd.Series(arr), errors="coerce").to_numpy(),
+            nan=0.0,
+        ).astype(np.int32)
+    return arr.astype(np.int32)
+
+
+def _to_float64_safe(arr: np.ndarray) -> np.ndarray:
+    """안전하게 float64로 변환한다 (NaN/None → 0.0)."""
+    if arr.dtype.kind in ('i', 'u', 'f'):
+        return np.nan_to_num(arr.astype(np.float64), nan=0.0)
+    if arr.dtype == object:
+        return np.nan_to_num(
+            pd.to_numeric(pd.Series(arr), errors="coerce").to_numpy(),
+            nan=0.0,
+        ).astype(np.float64)
+    return arr.astype(np.float64)
+
+
+def _extract_div_vals_numpy(
+    data: Dict[str, np.ndarray], col_names: list, n: int,
+) -> Optional[np.ndarray]:
+    """numpy dict에서 DIV_VAL 컬럼들을 (n, n_cols) 배열로 추출한다."""
+    present = [c for c in col_names if c in data]
+    if not present:
+        return None
+
+    n_cols = len(col_names)
+    result = np.full((n, n_cols), "", dtype=object)
+    for idx, col in enumerate(col_names):
+        if col in data:
+            result[:, idx] = _to_str_array(data[col])
+    return result
+
+
+# ---------------------------------------------------------------------------
+# DataFrame 기반 처리 (CSV 로딩 경로)
+# ---------------------------------------------------------------------------
 
 def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     """DB 컬럼명을 정규화된 이름으로 변환한다."""
@@ -247,3 +363,41 @@ def _extract_div_vals(df: pd.DataFrame, col_names: list) -> Optional[np.ndarray]
         if col in df.columns:
             result[:, idx] = df[col].fillna("").astype(str).to_numpy()
     return result
+
+
+def _build_mp_from_df(df: pd.DataFrame) -> ModelPointSet:
+    """DataFrame으로부터 ModelPointSet을 구축한다 (CSV 로딩용)."""
+    n = len(df)
+
+    # deductible: optional
+    if "deductible" in df.columns:
+        deductible = pd.to_numeric(df["deductible"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    else:
+        deductible = np.zeros(n, dtype=np.float64)
+
+    cls_cd = df["cls_cd"].to_numpy() if "cls_cd" in df.columns else np.full(n, "")
+    cov_cd = df["cov_cd"].to_numpy() if "cov_cd" in df.columns else np.full(n, "")
+    clos_ym = df["clos_ym"].to_numpy() if "clos_ym" in df.columns else np.full(n, "")
+
+    assm_div_vals = _extract_div_vals(df, ASSM_DIV_VAL_COLS)
+    rsk_rt_div_vals = _extract_div_vals(df, RSK_RT_DIV_VAL_COLS)
+
+    return ModelPointSet(
+        df=df,
+        n_points=n,
+        mp_ids=df["mp_id"].to_numpy(),
+        age_at_entry=df["age_at_entry"].to_numpy(dtype=np.int32),
+        bterm=df["bterm"].to_numpy(dtype=np.int32),
+        pterm=df["pterm"].to_numpy(dtype=np.int32),
+        premium=df["premium"].to_numpy(dtype=np.float64),
+        sum_assured=df["sum_assured"].to_numpy(dtype=np.float64),
+        sex_cd=df["sex_cd"].to_numpy(),
+        product_cd=df["product_cd"].to_numpy(),
+        ctr_ym=df["ctr_ym"].to_numpy(),
+        deductible=deductible,
+        cls_cd=cls_cd,
+        cov_cd=cov_cd,
+        clos_ym=clos_ym,
+        assm_div_vals=assm_div_vals,
+        rsk_rt_div_vals=rsk_rt_div_vals,
+    )

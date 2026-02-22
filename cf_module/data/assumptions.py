@@ -132,6 +132,13 @@ class AssumptionSet:
     beprd_raw_keys: Optional[np.ndarray] = None
 
 
+def _fill_none_str(arr: np.ndarray) -> np.ndarray:
+    """numpy 배열을 문자열로 변환한다 (None/NaN → "")."""
+    if arr.dtype == object:
+        return np.where(arr == None, "", arr).astype(str)  # noqa: E711
+    return arr.astype(str)
+
+
 class AssumptionLoader:
     """가정 데이터 로더
 
@@ -190,7 +197,8 @@ class AssumptionLoader:
 
         # IR_RSKRT_CHR: 4-파라미터 (UNION ALL 쿼리)
         try:
-            df_chr = self.reader.fetch_data("IR_RSKRT_CHR", params or ())
+            data_chr = self.reader.fetch_numpy("IR_RSKRT_CHR", params or ())
+            df_chr = pd.DataFrame(data_chr)
         except (KeyError, Exception):
             logger.warning("IR_RSKRT_CHR 쿼리 실패, 빈 위험률 테이블 반환")
             return MortalityTable(
@@ -204,20 +212,24 @@ class AssumptionLoader:
         # IR_RSKRT_VAL: 2-파라미터 (params의 앞쪽 2개만 사용)
         val_params = params[:2] if params and len(params) >= 2 else params
         try:
-            df_val = self.reader.fetch_data("IR_RSKRT_VAL", val_params or ())
+            data_val = self.reader.fetch_numpy("IR_RSKRT_VAL", val_params or ())
+            df_val = pd.DataFrame(data_val)
         except (KeyError, Exception):
             df_val = pd.DataFrame()
 
-        # 위험률 특성 정보 추출
-        rsk_rt_cd = df_chr["RSK_RT_CD"].to_numpy() if "RSK_RT_CD" in df_chr.columns else np.array([])
-        rsk_rt_nm = df_chr["RSK_RT_NM"].to_numpy() if "RSK_RT_NM" in df_chr.columns else np.array([])
-        chr_cd = df_chr["RSK_RT_CHR_CD"].to_numpy() if "RSK_RT_CHR_CD" in df_chr.columns else np.array([])
-        mm_trf = df_chr["MM_TRF_WAY_CD"].to_numpy() if "MM_TRF_WAY_CD" in df_chr.columns else np.array([])
-        revi_ym = df_chr["REVI_YM"].to_numpy() if "REVI_YM" in df_chr.columns else np.array([])
+        # 위험률 특성 정보 추출 (numpy dict에서 직접)
+        rsk_rt_cd = data_chr.get("RSK_RT_CD", np.array([]))
+        rsk_rt_nm = data_chr.get("RSK_RT_NM", np.array([]))
+        chr_cd = data_chr.get("RSK_RT_CHR_CD", np.array([]))
+        mm_trf = data_chr.get("MM_TRF_WAY_CD", np.array([]))
+        revi_ym = data_chr.get("REVI_YM", np.array([]))
 
         # 분류키 (DIV_VAL 컬럼들)
-        div_cols = [c for c in df_chr.columns if "DIV" in c.upper() and "VAL" in c.upper()]
-        div_keys = df_chr[div_cols].to_numpy() if div_cols else np.array([])
+        div_col_keys = [c for c in data_chr if "DIV" in c.upper() and "VAL" in c.upper()]
+        if div_col_keys:
+            div_keys = np.column_stack([data_chr[c] for c in div_col_keys])
+        else:
+            div_keys = np.array([])
 
         # 위험률 값을 복합키 dict로 변환
         rates = self._build_mortality_rates(df_chr, df_val)
@@ -283,39 +295,51 @@ class AssumptionLoader:
         logger.info("해약률 로딩")
 
         try:
-            df_trmnat = self.reader.fetch_data("IA_T_TRMNAT_RT", ())
+            data_trmnat = self.reader.fetch_numpy("IA_T_TRMNAT_RT", ())
         except (KeyError, Exception):
             logger.warning("IA_T_TRMNAT_RT 쿼리 실패, 빈 해약률 테이블 반환")
             return LapseTable()
 
         try:
-            df_driver = self.reader.fetch_data("IA_M_ASSM_DRIV", ())
+            data_driver = self.reader.fetch_numpy("IA_M_ASSM_DRIV", ())
         except (KeyError, Exception):
-            df_driver = pd.DataFrame()
+            data_driver = {}
 
         rates_pay: Dict[str, np.ndarray] = {}
         rates_npay: Dict[str, np.ndarray] = {}
         raw_data_np = None
         raw_keys_np = None
 
-        if not df_trmnat.empty:
-            raw_data_np = df_trmnat.to_numpy()
+        cols = list(data_trmnat.keys())
+        n_rows = len(data_trmnat[cols[0]]) if cols else 0
+
+        if n_rows > 0:
+            # 원시 데이터 보존
+            raw_data_np = np.column_stack([data_trmnat[c] for c in cols])
 
             # 복합키 생성 (| 구분자)
-            n_key_cols = min(18, len(df_trmnat.columns))
-            key_arr = df_trmnat.iloc[:, :n_key_cols].fillna("").astype(str).to_numpy()
-            raw_keys_np = np.array(["|".join(row) for row in key_arr])
+            n_key_cols = min(18, len(cols))
+            key_arrays = [_fill_none_str(data_trmnat[c]) for c in cols[:n_key_cols]]
+            key_stacked = np.column_stack(key_arrays)
+            raw_keys_np = np.array(["|".join(row) for row in key_stacked])
 
             # 값 컬럼: 20번째부터 마지막-2까지
-            if df_trmnat.shape[1] > 22:
+            n_cols = len(cols)
+            if n_cols > 22:
                 val_start = 20
-                val_end = df_trmnat.shape[1] - 2
-                rate_arr = df_trmnat.iloc[:, val_start:val_end].to_numpy(dtype=np.float64)
+                val_end = n_cols - 2
+                val_arrays = [data_trmnat[cols[i]].astype(np.float64) for i in range(val_start, val_end)]
+                rate_arr = np.column_stack(val_arrays) if val_arrays else np.zeros((n_rows, 0))
 
                 for key, rate_row in zip(raw_keys_np, rate_arr):
                     rates_pay[key] = rate_row
 
-        driver = df_driver.to_numpy() if not df_driver.empty else np.array([])
+        # 드라이버 설정
+        driv_cols = list(data_driver.keys())
+        if driv_cols and len(data_driver[driv_cols[0]]) > 0:
+            driver = np.column_stack([data_driver[c] for c in driv_cols])
+        else:
+            driver = np.array([])
 
         return LapseTable(
             rates_pay=rates_pay,
@@ -344,7 +368,7 @@ class AssumptionLoader:
         logger.info("왜도 로딩")
 
         try:
-            df_skew = self.reader.fetch_data("IA_T_SKEW", ())
+            data_skew = self.reader.fetch_numpy("IA_T_SKEW", ())
         except (KeyError, Exception):
             logger.warning("IA_T_SKEW 쿼리 실패, 빈 왜도 테이블 반환")
             return SkewTable()
@@ -353,16 +377,22 @@ class AssumptionLoader:
         raw_data_np = None
         raw_keys_np = None
 
-        if not df_skew.empty:
-            raw_data_np = df_skew.to_numpy()
+        cols = list(data_skew.keys())
+        n_rows = len(data_skew[cols[0]]) if cols else 0
 
-            n_key_cols = min(17, len(df_skew.columns))
-            key_arr = df_skew.iloc[:, :n_key_cols].fillna("").astype(str).to_numpy()
-            raw_keys_np = np.array(["|".join(row) for row in key_arr])
+        if n_rows > 0:
+            raw_data_np = np.column_stack([data_skew[c] for c in cols])
+
+            n_key_cols = min(17, len(cols))
+            key_arrays = [_fill_none_str(data_skew[c]) for c in cols[:n_key_cols]]
+            key_stacked = np.column_stack(key_arrays)
+            raw_keys_np = np.array(["|".join(row) for row in key_stacked])
 
             # 왜도 값: 17~40번째 컬럼 (24개월분)
-            if df_skew.shape[1] > 40:
-                val_arr = df_skew.iloc[:, 17:41].to_numpy(dtype=np.float64)
+            n_cols = len(cols)
+            if n_cols > 40:
+                val_arrays = [data_skew[cols[i]].astype(np.float64) for i in range(17, 41)]
+                val_arr = np.column_stack(val_arrays)
                 for key, val_row in zip(raw_keys_np, val_arr):
                     rates[key] = val_row
 
@@ -378,45 +408,46 @@ class AssumptionLoader:
         max_years = 120
 
         try:
-            df = self.reader.fetch_data("II_RSVAMT_BAS", params or ())
+            data = self.reader.fetch_numpy("II_RSVAMT_BAS", params or ())
         except (KeyError, Exception):
             logger.warning("II_RSVAMT_BAS 쿼리 실패, 빈 준비금 테이블 반환")
             n = len(mp_ids) if mp_ids is not None else 0
             return ReserveTable(v_end=np.zeros((n, max_years), dtype=np.float64), max_years=max_years)
 
-        if df.empty:
+        cols = list(data.keys())
+        n_rows = len(data[cols[0]]) if cols else 0
+
+        if n_rows == 0:
             n = len(mp_ids) if mp_ids is not None else 0
             return ReserveTable(v_end=np.zeros((n, max_years), dtype=np.float64), max_years=max_years)
 
+        # 대소문자 무관 매칭을 위한 매핑
+        col_lower_map = {c.lower(): c for c in cols}
+
         # vend_rsvamt 컬럼 추출 (vend_rsvamt1 ~ vend_rsvamt120)
-        v_cols = []
+        v_end = np.zeros((n_rows, max_years), dtype=np.float64)
         for y in range(1, max_years + 1):
             col_name = f"vend_rsvamt{y}"
-            # 대소문자 무관 매칭
-            matched = [c for c in df.columns if c.lower() == col_name.lower()]
-            if matched:
-                v_cols.append(matched[0])
-            else:
-                v_cols.append(None)
-
-        # 2D 배열 구축
-        n_rows = len(df)
-        v_end = np.zeros((n_rows, max_years), dtype=np.float64)
-        for idx, col in enumerate(v_cols):
-            if col is not None:
-                v_end[:, idx] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy()
+            matched_col = col_lower_map.get(col_name)
+            if matched_col is not None:
+                arr = data[matched_col]
+                if arr.dtype.kind in ('i', 'u', 'f'):
+                    v_end[:, y - 1] = np.nan_to_num(arr.astype(np.float64), nan=0.0)
+                else:
+                    v_end[:, y - 1] = np.nan_to_num(
+                        pd.to_numeric(pd.Series(arr), errors="coerce").to_numpy(),
+                        nan=0.0,
+                    )
 
         # mp_id 기준 정렬/매칭
-        id_col = None
+        id_arr = None
         for candidate in ["INFRC_IDNO", "mp_id", "MP_ID"]:
-            if candidate in df.columns:
-                id_col = candidate
+            if candidate in data:
+                id_arr = data[candidate]
                 break
 
-        if mp_ids is not None and id_col is not None:
-            df_ids = df[id_col].to_numpy()
-            # mp_ids 순서에 맞게 재정렬
-            id_to_idx = {mid: i for i, mid in enumerate(df_ids)}
+        if mp_ids is not None and id_arr is not None:
+            id_to_idx = {mid: i for i, mid in enumerate(id_arr)}
             reordered = np.zeros((len(mp_ids), max_years), dtype=np.float64)
             for i, mid in enumerate(mp_ids):
                 if mid in id_to_idx:
@@ -434,7 +465,7 @@ class AssumptionLoader:
         logger.info("경과년도별 지급률 로딩")
 
         try:
-            df = self.reader.fetch_data("IA_R_BEPRD_DEFRY_RT", ())
+            data_beprd = self.reader.fetch_numpy("IA_R_BEPRD_DEFRY_RT", ())
         except (KeyError, Exception):
             logger.warning("IA_R_BEPRD_DEFRY_RT 쿼리 실패, 빈 dict 반환")
             return {}, None, None
@@ -443,17 +474,23 @@ class AssumptionLoader:
         raw_data_np = None
         raw_keys_np = None
 
-        if not df.empty:
-            raw_data_np = df.to_numpy()
+        cols = list(data_beprd.keys())
+        n_rows = len(data_beprd[cols[0]]) if cols else 0
 
-            n_key_cols = min(18, len(df.columns))
-            key_arr = df.iloc[:, :n_key_cols].fillna("").astype(str).to_numpy()
-            raw_keys_np = np.array(["|".join(row) for row in key_arr])
+        if n_rows > 0:
+            raw_data_np = np.column_stack([data_beprd[c] for c in cols])
 
-            if df.shape[1] > 20:
+            n_key_cols = min(18, len(cols))
+            key_arrays = [_fill_none_str(data_beprd[c]) for c in cols[:n_key_cols]]
+            key_stacked = np.column_stack(key_arrays)
+            raw_keys_np = np.array(["|".join(row) for row in key_stacked])
+
+            n_cols = len(cols)
+            if n_cols > 20:
                 val_start = 18
-                val_end = df.shape[1] - 2
-                val_arr = df.iloc[:, val_start:val_end].to_numpy(dtype=np.float64)
+                val_end = n_cols - 2
+                val_arrays = [data_beprd[cols[i]].astype(np.float64) for i in range(val_start, val_end)]
+                val_arr = np.column_stack(val_arrays) if val_arrays else np.zeros((n_rows, 0))
                 for key, val_row in zip(raw_keys_np, val_arr):
                     rates[key] = val_row
 

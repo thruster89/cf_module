@@ -15,6 +15,7 @@ import pandas as pd
 from cf_module.config import BatchConfig, CFConfig
 from cf_module.data.assumptions import AssumptionSet
 from cf_module.data.model_point import ModelPointSet
+from cf_module.data.pre_resolve import PreResolvedRates
 from cf_module.projection.projector import (
     ProjectionResult,
     result_to_summary_df,
@@ -72,17 +73,34 @@ def split_model_points(mp: ModelPointSet, chunk_size: int) -> List[ModelPointSet
     return chunks
 
 
+def split_pre_resolved(
+    pre: PreResolvedRates,
+    chunk_size: int,
+    n_total: int,
+) -> List[PreResolvedRates]:
+    """PreResolvedRates를 청크 단위로 분할한다."""
+    n_chunks = math.ceil(n_total / chunk_size)
+    chunks = []
+    for i in range(n_chunks):
+        start = i * chunk_size
+        end = min(start + chunk_size, n_total)
+        chunks.append(pre.slice(start, end))
+    return chunks
+
+
 def _run_single_chunk(args: tuple) -> pd.DataFrame:
     """단일 청크 프로젝션 실행 (ProcessPoolExecutor용 직렬화 가능 함수)
 
     Args:
-        args: (chunk_mp, assumptions, config) 튜플
+        args: (chunk_mp, assumptions, config, pre_resolved_chunk) 튜플
 
     Returns:
         요약 DataFrame
     """
-    chunk_mp, assumptions, config = args
-    result = run_projection(chunk_mp, assumptions, config)
+    chunk_mp, assumptions, config, pre_resolved_chunk = args
+    result = run_projection(
+        chunk_mp, assumptions, config, pre_resolved=pre_resolved_chunk
+    )
     return result_to_summary_df(result)
 
 
@@ -91,14 +109,20 @@ def run_batch_projection(
     assumptions: AssumptionSet,
     config: CFConfig,
     progress_callback: Callable[[int, int], None] | None = None,
+    pre_resolved: PreResolvedRates | None = None,
 ) -> pd.DataFrame:
     """배치 프로젝션을 실행한다.
+
+    pre_resolved가 제공되면:
+    - 벡터화된 lapse/skew 매핑 사용 (Python 루프 제거)
+    - ProcessPoolExecutor 병렬 처리 가능 (reader 의존 없음)
 
     Args:
         mp: 전체 Model Point
         assumptions: 가정 데이터
         config: 전역 설정
         progress_callback: 진행률 콜백 (completed, total)
+        pre_resolved: 사전 해석된 가정 비율
 
     Returns:
         전체 요약 DataFrame (MP별 현가 등)
@@ -107,18 +131,29 @@ def run_batch_projection(
     chunks = split_model_points(mp, batch_cfg.chunk_size)
     n_chunks = len(chunks)
 
+    # pre_resolved도 동일하게 분할
+    pre_chunks: List[PreResolvedRates | None] = [None] * n_chunks
+    if pre_resolved is not None:
+        pre_chunks = split_pre_resolved(
+            pre_resolved, batch_cfg.chunk_size, mp.n_points
+        )
+
     logger.info(
         f"배치 프로젝션 시작: {mp.n_points}건, "
-        f"{n_chunks}청크, workers={batch_cfg.n_workers}"
+        f"{n_chunks}청크, workers={batch_cfg.n_workers}, "
+        f"pre_resolved={'O' if pre_resolved else 'X'}"
     )
 
     results: List[pd.DataFrame] = []
 
     if batch_cfg.use_multiprocessing and n_chunks > 1 and batch_cfg.n_workers > 1:
-        # 병렬 처리
+        # 병렬 처리 (pre_resolved 있으면 DB mode도 동작)
         with ProcessPoolExecutor(max_workers=batch_cfg.n_workers) as executor:
             futures = {
-                executor.submit(_run_single_chunk, (chunk, assumptions, config)): idx
+                executor.submit(
+                    _run_single_chunk,
+                    (chunk, assumptions, config, pre_chunks[idx]),
+                ): idx
                 for idx, chunk in enumerate(chunks)
             }
 
@@ -138,7 +173,9 @@ def run_batch_projection(
     else:
         # 순차 처리
         for idx, chunk in enumerate(chunks):
-            result = run_projection(chunk, assumptions, config)
+            result = run_projection(
+                chunk, assumptions, config, pre_resolved=pre_chunks[idx]
+            )
             df = result_to_summary_df(result)
             results.append(df)
 
@@ -158,6 +195,7 @@ def run_batch_projection_detail(
     mp: ModelPointSet,
     assumptions: AssumptionSet,
     config: CFConfig,
+    pre_resolved: PreResolvedRates | None = None,
 ) -> List[ProjectionResult]:
     """배치 프로젝션을 실행하고, 청크별 상세 결과를 반환한다.
 
@@ -167,10 +205,18 @@ def run_batch_projection_detail(
         ProjectionResult 리스트 (청크별)
     """
     chunks = split_model_points(mp, config.batch.chunk_size)
+    pre_chunks: List[PreResolvedRates | None] = [None] * len(chunks)
+    if pre_resolved is not None:
+        pre_chunks = split_pre_resolved(
+            pre_resolved, config.batch.chunk_size, mp.n_points
+        )
+
     results = []
 
     for idx, chunk in enumerate(chunks):
-        result = run_projection(chunk, assumptions, config)
+        result = run_projection(
+            chunk, assumptions, config, pre_resolved=pre_chunks[idx]
+        )
         results.append(result)
         logger.info(f"상세 프로젝션 청크 완료: {idx + 1}/{len(chunks)}")
 
