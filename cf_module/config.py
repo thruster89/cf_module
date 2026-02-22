@@ -106,6 +106,9 @@ class CFConfig:
     # "ifrs17", "kics", "pricing" 중 선택
     run_targets: List[str] = field(default_factory=lambda: ["ifrs17", "kics", "pricing"])
 
+    # 가정 로딩 스킵 여부 (pricing 단독 모드 시 validate()에서 자동 설정)
+    skip_assumptions: bool = False
+
     # 디버그 모드: 단건 MP 중간테이블 CSV 출력
     debug: bool = False
 
@@ -113,11 +116,24 @@ class CFConfig:
     def is_monthly(self) -> bool:
         return self.projection.time_step == "monthly"
 
+    @property
+    def is_pricing_only(self) -> bool:
+        """pricing 단독 실행 모드 여부"""
+        return set(self.run_targets) == {"pricing"}
+
     def validate(self) -> None:
-        """설정값 유효성 검증"""
+        """설정값 유효성 검증 및 모드별 자동 보정"""
         invalid = set(self.run_targets) - VALID_TARGETS
         if invalid:
             raise ValueError(
                 f"잘못된 run_targets: {invalid}. "
                 f"허용값: {VALID_TARGETS}"
             )
+
+        # pricing 단독 모드 자동 보정
+        if self.is_pricing_only:
+            # time_step 미명시(monthly 기본값) 시 yearly로 전환
+            if self.projection.time_step == "monthly":
+                self.projection.time_step = "yearly"
+            # 가정 로딩 스킵 활성화
+            self.skip_assumptions = True
