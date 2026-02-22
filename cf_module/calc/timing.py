@@ -13,6 +13,9 @@ import numpy as np
 
 from cf_module.config import ProjectionConfig
 from cf_module.data.model_point import ModelPointSet
+from cf_module.utils.logger import get_logger
+
+logger = get_logger("timing")
 
 MONTHS_IN_YEAR = 12
 
@@ -74,6 +77,8 @@ def build_timing(
     """
     n = mp.n_points
     clos_ym = int(config.base_date)  # 결산년월 (yyyymm)
+    logger.debug("[TIMING] -- 시간축 생성 시작 --")
+    logger.debug("[TIMING] n_points=%d, base_date=%s, time_step=%s", n, config.base_date, config.time_step)
 
     # -- 기초 경과개월 계산 (벡터화) --
     ctr_ym = mp.ctr_ym.astype(np.int64)
@@ -90,6 +95,12 @@ def build_timing(
     ).astype(np.int32)
     elapsed_month_0 = np.maximum(elapsed_month_0, 1)
 
+    for idx in range(min(n, 3)):
+        logger.debug(
+            "[TIMING] #%d  ctr_ym=%s  elapsed_month_0=%d",
+            idx, ctr_ym[idx], elapsed_month_0[idx],
+        )
+
     # 경과연수 (올림)
     elapsed_year_0 = ((elapsed_month_0 - 1) // MONTHS_IN_YEAR + 1).astype(np.int32)
 
@@ -103,6 +114,13 @@ def build_timing(
     # 최대 프로젝션 길이 (전체 MP 공통)
     max_steps = int(np.max(proj_length)) if n > 0 else 0
     max_steps = min(max_steps, config.max_proj_months)
+
+    logger.debug(
+        "[TIMING] bterm_months: min=%d max=%d, pterm_months: min=%d max=%d",
+        int(np.min(bterm_months)), int(np.max(bterm_months)),
+        int(np.min(pterm_months)), int(np.max(pterm_months)),
+    )
+    logger.debug("[TIMING] proj_length: min=%d max=%d → max_steps=%d", int(np.min(proj_length)), int(np.max(proj_length)), max_steps)
 
     if max_steps == 0:
         # 모든 MP가 만기 도래
@@ -147,6 +165,12 @@ def build_timing(
     duration_months = np.where(is_in_force, duration_months, 0)
     duration_years = np.where(is_in_force, duration_years, 0)
     age = np.where(is_in_force, age, 0)
+
+    for idx in range(min(n, 3)):
+        logger.debug("[TIMING] #%d  duration_months[:12] = %s", idx, duration_months[idx, :12].tolist())
+        logger.debug("[TIMING] #%d  duration_years[:12]  = %s", idx, duration_years[idx, :12].tolist())
+        logger.debug("[TIMING] #%d  age[:12]             = %s", idx, age[idx, :12].tolist())
+    logger.debug("[TIMING] -- 시간축 생성 완료: %d시점 --", max_steps)
 
     return TimingResult(
         t=t,

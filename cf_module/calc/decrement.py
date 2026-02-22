@@ -21,6 +21,9 @@ from cf_module.calc.timing import TimingResult
 from cf_module.config import CFConfig, ScenarioConfig
 from cf_module.data.assumptions import AssumptionSet, MortalityTable, SkewTable, LapseTable
 from cf_module.data.model_point import ModelPointSet
+from cf_module.utils.logger import get_logger
+
+logger = get_logger("decrement")
 
 MONTHS_IN_YEAR = 12
 
@@ -86,6 +89,7 @@ def build_decrement(
     """
     n = mp.n_points
     s = timing.n_steps
+    logger.debug("[DEC] -- 탈퇴율 산출 시작: n=%d, steps=%d --", n, s)
 
     if s == 0:
         empty = np.zeros((n, 0), dtype=np.float64)
@@ -101,61 +105,134 @@ def build_decrement(
         and config is not None
         and assumptions.mortality.raw_val is not None
     )
+    logger.debug("[DEC] mode=%s", "DB키매칭" if use_db_mode else "스텁(stub)")
 
-    # -- 사망률 매핑 --
+    # -- [1] 사망률 매핑 (코드별 BE 월간) --
+    logger.debug("[DEC] -- [1] 사망률(qx) 매핑 시작 --")
     qx_raw_by_risk = None
     qx_be_annual_by_risk = None
+    qx_be_by_risk = None
+    rsk_rt_cd_arr = None
+    mm_trf_arr = None
+
     if use_db_mode:
-        qx_monthly, qx_be_by_risk, rsk_rt_cd_arr, mm_trf_arr, qx_raw_by_risk, qx_be_annual_by_risk = _map_mortality_db(
+        rsk_rt_be_monthly, rsk_rt_cd_arr, mm_trf_arr, qx_raw_by_risk, qx_be_annual_by_risk = _map_mortality_db(
             mp, timing, assumptions, reader, config
         )
+        qx_be_by_risk = rsk_rt_be_monthly  # (n_steps, n_risks) 코드별 BE 월간
         qx_annual = np.tile(np.sum(qx_be_annual_by_risk, axis=1), (n, 1))
+        logger.debug("[DEC] qx_be_by_risk: shape=%s (코드별, 중복제거 전)", qx_be_by_risk.shape)
     else:
         qx_annual = _map_mortality(mp, timing, assumptions.mortality, scenario)
         qx_monthly = _annual_to_monthly(qx_annual)
-        qx_be_by_risk = None
-        rsk_rt_cd_arr = None
-        mm_trf_arr = None
+        logger.debug("[DEC] qx_monthly(stub): shape=%s", qx_monthly.shape)
 
-    # -- 해약률 매핑 --
+    # -- [2] 해약률 매핑 --
+    logger.debug("[DEC] -- [2] 해약률(wx) 매핑 시작 --")
     if use_db_mode:
         wx_annual = _map_lapse_db(mp, timing, assumptions, reader, config)
     else:
         wx_annual = _map_lapse(mp, timing, assumptions.lapse, assumptions.skew, scenario)
     wx_monthly = _annual_to_monthly(wx_annual)
+    logger.debug("[DEC] wx_monthly: shape=%s, 처음4개월=%s",
+                 wx_monthly.shape, wx_monthly[0, :4].tolist())
 
-    # -- 스큐 매핑 --
+    # -- [3] 스큐 매핑 --
+    logger.debug("[DEC] -- [3] 스큐(skew) 매핑 시작 --")
     skew_arr = None
     if use_db_mode:
         skew_arr = _map_skew_db(mp, timing, assumptions, reader, config)
 
-    # 시나리오 배수 적용
-    if not use_db_mode:
-        pass  # 이미 _map_mortality에서 적용
+    if skew_arr is not None:
+        logger.debug("[DEC] skew: 처음4개월=%s", skew_arr[:4].tolist() if len(skew_arr) >= 4 else skew_arr.tolist())
     else:
-        qx_monthly *= scenario.mortality_multiplier
+        logger.debug("[DEC] skew: None (미적용)")
 
+    # 시나리오 배수 적용
+    if use_db_mode:
+        qx_be_by_risk = qx_be_by_risk * scenario.mortality_multiplier
     wx_monthly *= scenario.lapse_multiplier
 
-    # 보험기간 외 마스킹
-    qx_monthly = np.where(timing.is_in_force, qx_monthly, 0.0)
+    # 보험기간 외 마스킹 (wx)
     wx_monthly = np.where(timing.is_in_force, wx_monthly, 0.0)
 
-    # -- 총 탈퇴율 --
-    dx_monthly = 1.0 - (1.0 - qx_monthly) * (1.0 - wx_monthly)
+    # -- [4] 중복제거 위험률 산출 --
+    if use_db_mode:
+        logger.debug("[DEC] -- [4] 중복제거 위험률 산출 --")
+        mort = assumptions.mortality
+
+        # 탈퇴 위험률 플래그: RSVAMT_DEFRY_YN=1 또는 BNFT_DRPO_YN=1
+        rsvamt_yn = mort.rsvamt_defry_yn if mort.rsvamt_defry_yn is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
+        bnft_yn = mort.bnft_drpo_yn if mort.bnft_drpo_yn is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
+        is_exit = ((rsvamt_yn == 1) | (bnft_yn == 1)).astype(int)
+
+        dead_rt_dvcd = mort.dead_rt_dvcd if mort.dead_rt_dvcd is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
+        rsk_grp_no = mort.rsk_grp_no if mort.rsk_grp_no is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
+
+        logger.debug("[DEC] 탈퇴대상: is_exit=%s (RSVAMT=%s, BNFT=%s)",
+                     is_exit.tolist(), rsvamt_yn.tolist(), bnft_yn.tolist())
+        logger.debug("[DEC] dead_rt_dvcd=%s, rsk_grp_no=%s",
+                     dead_rt_dvcd.tolist(), rsk_grp_no.tolist())
+
+        # 중복제거 (단건 i=0 기준)
+        wx_deduped_1d, qx_deduped_by_risk = _calc_dedup_rates(
+            wx_monthly[0, :],        # (n_steps,)
+            qx_be_by_risk,           # (n_steps, n_risks)
+            dead_rt_dvcd,
+            rsk_grp_no,
+            is_exit,
+        )
+
+        # qx_monthly: 탈퇴 대상 코드의 중복제거 합계
+        qx_total_1d = np.sum(qx_deduped_by_risk[:, is_exit == 1], axis=1)  # (n_steps,)
+        qx_monthly = np.tile(qx_total_1d, (n, 1))
+        qx_monthly = np.clip(qx_monthly, 0.0, 1.0)
+
+        # wx_monthly: 중복제거 후
+        wx_monthly = np.tile(wx_deduped_1d, (n, 1))
+
+        # 보험기간 외 마스킹
+        qx_monthly = np.where(timing.is_in_force, qx_monthly, 0.0)
+        wx_monthly = np.where(timing.is_in_force, wx_monthly, 0.0)
+
+        # qx_be_by_risk도 중복제거 버전으로 갱신
+        qx_be_by_risk = qx_deduped_by_risk
+    else:
+        # 스텁 모드: 기존 로직
+        if not use_db_mode:
+            pass  # scenario multiplier already applied in _map_mortality
+        qx_monthly = np.where(timing.is_in_force, qx_monthly, 0.0)
+
+    # -- 총 탈퇴율 (가산 모델: dx = qx + wx) --
+    dx_monthly = qx_monthly + wx_monthly
     dx_monthly = np.clip(dx_monthly, 0.0, 1.0)
 
     # -- 생존확률: tpx[t] = prod(1 - dx[0:t]) --
     survive_monthly = 1.0 - dx_monthly
-    # tpx[t]는 t시점 초(BOT) 생존확률 → t=0은 1.0
     tpx = np.ones((n, s), dtype=np.float64)
     if s > 1:
         tpx[:, 1:] = np.cumprod(survive_monthly[:, :-1], axis=1)
 
-    # -- 탈퇴자 비율 --
+    # -- 탈퇴자 비율 (가산 모델) --
     d_death = tpx * qx_monthly
-    d_lapse = tpx * (1.0 - qx_monthly) * wx_monthly
+    d_lapse = tpx * wx_monthly
     d_survive = tpx * survive_monthly
+
+    # t=0~3 시점별 계산 흐름 요약
+    show = min(s, 4)
+    logger.debug("[DEC]")
+    logger.debug("[DEC] --- t별 계산 흐름 (i=0, t=0~%d) ---", show - 1)
+    logger.debug("[DEC]   %-4s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s", "t", "qx_mon", "wx_mon", "dx_mon", "tpx(BOT)", "d_death", "d_lapse", "d_survive")
+    for t in range(show):
+        logger.debug(
+            "[DEC]   %-4d  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f",
+            t, qx_monthly[0, t], wx_monthly[0, t], dx_monthly[0, t],
+            tpx[0, t], d_death[0, t], d_lapse[0, t], d_survive[0, t],
+        )
+    if s > show:
+        logger.debug("[DEC]   ... (이하 %d시점 생략)", s - show)
+    logger.debug("[DEC]")
+    logger.debug("[DEC] -- 탈퇴율 산출 완료 --")
 
     return DecrementResult(
         qx_annual=qx_annual,
@@ -179,6 +256,101 @@ def build_decrement(
 def _annual_to_monthly(annual_rate: np.ndarray) -> np.ndarray:
     """연율을 월율로 변환한다. 1 - (1 - q)^(1/12)"""
     return 1.0 - np.power(np.maximum(1.0 - annual_rate, 0.0), 1.0 / MONTHS_IN_YEAR)
+
+
+# =========================================================================
+# 중복제거 위험률 산출
+# =========================================================================
+
+def _calc_dedup_rates(
+    wx_monthly_1d: np.ndarray,
+    qx_be_monthly: np.ndarray,
+    dead_rt_dvcd: np.ndarray,
+    rsk_grp_no: np.ndarray,
+    is_exit: np.ndarray,
+):
+    """중복탈퇴 위험률을 산출한다.
+
+    q'ᵢ = qᵢ × (1 - Σⱼ(qⱼ × Cᵢⱼ) / 2)
+    Cᵢⱼ = 0: ①자기자신, ②동일위험그룹, ③j가 사망위험
+    그 외 Cᵢⱼ = 1
+
+    Args:
+        wx_monthly_1d: (n_steps,) 월간 해지율
+        qx_be_monthly: (n_steps, n_risks) 코드별 BE 월간 위험률
+        dead_rt_dvcd:  (n_risks,) 0=사망, 1=비사망
+        rsk_grp_no:    (n_risks,) 위험그룹번호
+        is_exit:       (n_risks,) 탈퇴위험률 여부 (RSVAMT/BNFT DRPO YN=1)
+
+    Returns:
+        (wx_deduped, qx_deduped_by_risk)
+        - wx_deduped: (n_steps,) 중복제거 해지율
+        - qx_deduped_by_risk: (n_steps, n_risks) 중복제거 위험률 (코드별)
+          탈퇴 비대상 코드는 원래 값 유지 (중복제거 미적용)
+    """
+    n_steps, n_risks = qx_be_monthly.shape
+
+    # 탈퇴 위험률만 추출
+    exit_idx = np.where(is_exit)[0]
+    n_exit = len(exit_idx)
+
+    if n_exit == 0:
+        # 탈퇴 위험률 없음 → 해지율만 그대로
+        return wx_monthly_1d.copy(), qx_be_monthly.copy()
+
+    n_rates = 1 + n_exit  # w + 탈퇴 qi들
+
+    # r: (n_steps, n_rates)
+    r = np.zeros((n_steps, n_rates), dtype=np.float64)
+    r[:, 0] = wx_monthly_1d
+    r[:, 1:] = qx_be_monthly[:, exit_idx]
+
+    # d: (n_rates,) — DEAD_RT_DVCD (해지=1 강제)
+    d = np.zeros(n_rates, dtype=np.float64)
+    d[0] = 1.0
+    d[1:] = dead_rt_dvcd[exit_idx].astype(np.float64)
+
+    # g: (n_rates,) — RSK_GRP_NO (해지=0 강제)
+    g = np.zeros(n_rates, dtype=int)
+    g[0] = 0
+    g[1:] = rsk_grp_no[exit_idx].astype(int)
+
+    # C 행렬: (n_rates, n_rates)
+    C = np.ones((n_rates, n_rates), dtype=np.float64)
+    np.fill_diagonal(C, 0.0)                          # ① 자기자신
+    C *= (g[:, None] != g[None, :]).astype(np.float64) # ② 동일위험그룹
+    C *= d[None, :]                                    # ③ j가 사망 → column 0
+
+    # 중복제거: adjustment[t,i] = Σⱼ r[t,j] × C[i,j] = (r @ C.T)[t,i]
+    # C가 비대칭(③조건이 column mask)이므로 C.T 필요
+    adjustment = r @ C.T                  # (n_steps, n_rates)
+    r_deduped = r * (1.0 - adjustment / 2.0)
+
+    # 결과 분리
+    wx_deduped = r_deduped[:, 0]
+
+    # 전체 risk 배열에 deduped 값 기록 (비탈퇴 코드는 원래 값 유지)
+    qx_deduped = qx_be_monthly.copy()
+    qx_deduped[:, exit_idx] = r_deduped[:, 1:]
+
+    # 로그
+    logger.debug("[DEC-DEDUP] C 행렬 (%d x %d):", n_rates, n_rates)
+    for row_i in range(n_rates):
+        label = "w" if row_i == 0 else str(exit_idx[row_i - 1])
+        logger.debug("[DEC-DEDUP]   [%s] %s", label, C[row_i, :].tolist())
+
+    show_t = min(n_steps, 4)
+    logger.debug("[DEC-DEDUP]")
+    logger.debug("[DEC-DEDUP] --- 중복제거 전/후 (t=0~%d) ---", show_t - 1)
+    logger.debug("[DEC-DEDUP]   %-4s  %-14s  %-14s  %-14s  %-14s",
+                 "t", "wx_before", "wx_after", "qx_rsvamt_bef", "qx_rsvamt_aft")
+    for t in range(show_t):
+        qx_sum_before = np.sum(qx_be_monthly[t, exit_idx])
+        qx_sum_after = np.sum(r_deduped[t, 1:])
+        logger.debug("[DEC-DEDUP]   %-4d  %-14.10f  %-14.10f  %-14.10f  %-14.10f",
+                     t, wx_monthly_1d[t], wx_deduped[t], qx_sum_before, qx_sum_after)
+
+    return wx_deduped, qx_deduped
 
 
 # =========================================================================
@@ -215,11 +387,14 @@ def _map_mortality_db(
     bterm = int(mp.bterm[i])
     duration_values = timing.duration_years[i, :].astype(int)
 
+    logger.debug("[DEC-QX] DB모드: i=%d, age=%d, bterm=%d", i, age, bterm)
+
     # 1. MortalityKeyBuilder로 복합키 구축
     rsk_rt_div_vals = mp.rsk_rt_div_vals if mp.rsk_rt_div_vals is not None else np.full((n, 10), "", dtype=object)
     risk_keys, range_qx_code, range_qx_info = MortalityKeyBuilder.build_risk_keys(
         mortality.raw_chr, rsk_rt_div_vals[i:i+1, :]
     )
+    logger.debug("[DEC-QX] risk_keys(%d): %s", len(risk_keys), list(risk_keys[:5]))
 
     # 2. match_rates
     rsk_rt = MortalityKeyBuilder.match_rates(
@@ -227,6 +402,7 @@ def _map_mortality_db(
         age, bterm, duration_values,
     )
     # rsk_rt: (n_steps, n_risks)
+    logger.debug("[DEC-QX] rsk_rt shape=%s", rsk_rt.shape)
 
     # 3. BEPRD_DEFRY_RT 매핑
     rsk_rt_cd_list = mortality.rsk_rt_cd
@@ -234,6 +410,8 @@ def _map_mortality_db(
         mp, assumptions, reader, config, rsk_rt_cd_list, duration_values, i
     )
     # beprd: (n_steps, n_risks) 또는 ones
+
+    logger.debug("[DEC-QX] BEPRD shape=%s", beprd.shape)
 
     # 4. rsk_rt_be = rsk_rt * BEPRD_DEFRY_RT
     rsk_rt_be = rsk_rt * beprd
@@ -251,18 +429,26 @@ def _map_mortality_db(
     if np.any(c2):
         rsk_rt_be_monthly[:, c2] = rsk_rt_be[:, c2] / 12.0
 
-    # 6. DEAD_RT_DVCD 기준 합산 → 총 사망률
-    dead_rt_dvcd = range_qx_info[:, 3] if range_qx_info.shape[1] > 3 else None
-    qx_total = np.sum(rsk_rt_be_monthly, axis=1)  # (n_steps,)
+    # -- 위험률코드별 계산 흐름 로그 (t=0~3) --
+    show_t = min(s, 4)
+    n_risks = len(rsk_rt_cd_list)
+    logger.debug("[DEC-QX]")
+    logger.debug("[DEC-QX] --- 위험률코드별 계산 흐름 (t=0~%d, %d개 코드) ---", show_t - 1, n_risks)
+    for j in range(n_risks):
+        rsk_cd = rsk_rt_cd_list[j]
+        trf = mm_trf[j]
+        trf_label = {1: "1-(1-q)^(1/12)", 2: "q/12", 0: "직접"}
+        logger.debug("[DEC-QX]   RSK_RT_CD=%s  mm_trf=%d(%s)", rsk_cd, trf, trf_label.get(trf, "?"))
+        logger.debug("[DEC-QX]     %-4s  %-14s  %-14s  %-14s  %-14s",
+                     "t", "RSK_RT(raw)", "BEPRD", "BE_annual", "BE_monthly")
+        for t in range(show_t):
+            logger.debug("[DEC-QX]     %-4d  %-14.10f  %-14.10f  %-14.10f  %-14.10f",
+                         t, rsk_rt[t, j], beprd[t, j], rsk_rt_be[t, j], rsk_rt_be_monthly[t, j])
+        if s > show_t:
+            logger.debug("[DEC-QX]     ... (이하 %d시점 생략)", s - show_t)
 
-    # (n_points, n_steps)로 확장
-    qx_monthly = np.tile(qx_total, (n, 1))
-    qx_monthly = np.clip(qx_monthly, 0.0, 1.0)
-
-    # qx_annual: 총 연간 사망률 (BE 적용 후, 월변환 전 합산)
-    qx_annual = np.tile(np.sum(rsk_rt_be, axis=1), (n, 1))
-
-    return qx_monthly, rsk_rt_be_monthly, rsk_rt_cd_list, mm_trf, rsk_rt, rsk_rt_be
+    # 6. 코드별 BE 월간 결과만 반환 (합산은 중복제거 후 build_decrement에서)
+    return rsk_rt_be_monthly, rsk_rt_cd_list, mm_trf, rsk_rt, rsk_rt_be
 
 
 def _get_beprd_for_risks(
@@ -281,7 +467,7 @@ def _get_beprd_for_risks(
     # AssumptionKeyBuilder로 BEPRD 키 구축
     assm_div_vals = mp.assm_div_vals if mp.assm_div_vals is not None else np.full((mp.n_points, 15), "", dtype=object)
 
-    key_builder = AssumptionKeyBuilder(reader, config.contract.assm_grp_id)
+    key_builder = AssumptionKeyBuilder(reader, config.runset.assm_grp_id)
     keys, resolved = key_builder.build_keys_for_type(
         "경과년도별지급률",
         mp.product_cd[point_idx:point_idx+1],
@@ -304,10 +490,23 @@ def _get_beprd_for_risks(
         match_idx = np.where(beprd_find_keys == key)[0]
         if len(match_idx) > 0:
             result[risk_idx, :] = beprd_raw_data[match_idx[0], 18:-2].astype(np.float64)
+            logger.debug("[DEC-BEPRD] RSK_RT_CD=%s  key=%s  match_row=%d",
+                         rsk_rt_cd_list[risk_idx], key, match_idx[0])
+        else:
+            logger.debug("[DEC-BEPRD] RSK_RT_CD=%s  key=%s  ** NO MATCH (default=1.0) **",
+                         rsk_rt_cd_list[risk_idx], key)
 
     # duration_values로 인덱싱: (n_risks, max_dur) → (n_steps, n_risks)
     dur_idx = np.clip(duration_values - 1, 0, result.shape[1] - 1)
     beprd_out = result[:, dur_idx].T  # (n_steps, n_risks)
+
+    # BEPRD 매칭 결과 로그 (위험률코드별 처음4시점)
+    show_t = min(n_steps, 4)
+    logger.debug("[DEC-BEPRD] dur_idx[:4]=%s → BEPRD 값:", dur_idx[:show_t].tolist())
+    for j in range(n_risks):
+        vals = [beprd_out[t, j] for t in range(show_t)]
+        logger.debug("[DEC-BEPRD]   RSK_RT_CD=%s  BEPRD[:4]=%s",
+                     rsk_rt_cd_list[j], ["%.10f" % v for v in vals])
 
     return beprd_out
 
@@ -336,8 +535,9 @@ def _map_lapse_db(
 
     assm_div_vals = mp.assm_div_vals if mp.assm_div_vals is not None else np.full((n, 15), "", dtype=object)
 
-    key_builder = AssumptionKeyBuilder(reader, config.contract.assm_grp_id)
+    key_builder = AssumptionKeyBuilder(reader, config.runset.assm_grp_id)
 
+    logger.debug("[DEC-WX] DB모드 해약률 매핑: n=%d", n)
     for i in range(n):
         pterm_i = int(mp.pterm[i])
         in_force = timing.is_in_force[i, :]
@@ -367,6 +567,9 @@ def _map_lapse_db(
         match1 = np.where(assm_find_key == keys_pay[0])[0]
         # 납입후 해약률
         match2 = np.where(assm_find_key == keys_npay[0])[0]
+
+        logger.debug("[DEC-WX] #%d key_pay=%s → match=%d, key_npay=%s → match=%d",
+                     i, keys_pay[0], len(match1), keys_npay[0], len(match2))
 
         if len(match1) > 0 and len(match2) > 0:
             lapse_rate_1 = raw_data[match1[0], 20:-2].astype(np.float64)
@@ -414,7 +617,7 @@ def _map_skew_db(
 
     assm_div_vals = mp.assm_div_vals if mp.assm_div_vals is not None else np.full((n, 15), "", dtype=object)
 
-    key_builder = AssumptionKeyBuilder(reader, config.contract.assm_grp_id)
+    key_builder = AssumptionKeyBuilder(reader, config.runset.assm_grp_id)
 
     # 단건 (i=0) 기준
     i = 0
@@ -432,6 +635,7 @@ def _map_skew_db(
     raw_data = skew_table.raw_data
 
     match_idx = np.where(assm_find_key == keys[0])[0]
+    logger.debug("[DEC-SKEW] key=%s → match=%d", keys[0], len(match_idx))
     if len(match_idx) > 0:
         skew_raw = raw_data[match_idx[0], 17:41].astype(np.float64)  # 24개월분
 

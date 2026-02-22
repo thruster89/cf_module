@@ -93,46 +93,96 @@ def run_projection(
     Returns:
         ProjectionResult
     """
+    _sep = "-" * 60
     logger.info(f"프로젝션 시작: {mp.n_points}건")
+    logger.debug("")
+    logger.debug("=" * 60)
+    logger.debug("[PROJ] 프로젝션 파이프라인 시작: %d건, mode=%s, time_step=%s",
+                 mp.n_points, config.run_mode, config.projection.time_step)
+    logger.debug("=" * 60)
 
     # 1. 시간축 생성
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 1/8: 시간축 생성")
+    logger.debug(_sep)
     timing = build_timing(mp, config.projection)
 
     if not config.is_monthly:
+        logger.debug("[PROJ]   연별 변환 적용 (monthly -> yearly)")
         timing = to_yearly(timing)
 
     logger.info(f"시간축 생성 완료: {timing.n_steps}시점")
 
     # 2. 탈퇴율 산출
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 2/8: 탈퇴율 산출")
+    logger.debug(_sep)
     decrement = build_decrement(
         mp, timing, assumptions, config.scenario,
         reader=reader, config=config,
     )
 
     # 3. 보험료 CF
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 3/8: 보험료 CF")
+    logger.debug(_sep)
     premium = calc_premium_cf(mp, timing, decrement)
+    logger.debug("[PROJ]   gross_premium shape=%s, sum=%.0f", premium.gross_premium.shape, float(np.sum(premium.gross_premium)))
 
     # 4. 급부 CF
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 4/8: 급부 CF")
+    logger.debug(_sep)
     benefit = calc_benefit_cf(mp, timing, decrement)
+    logger.debug("[PROJ]   total_benefit shape=%s, sum=%.0f", benefit.total_benefit.shape, float(np.sum(benefit.total_benefit)))
 
     # 5. 사업비 CF
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 5/8: 사업비 CF")
+    logger.debug(_sep)
     expense = calc_expense_cf(mp, timing, decrement, assumptions.expense)
+    logger.debug("[PROJ]   total_expense shape=%s, sum=%.0f", expense.total_expense.shape, float(np.sum(expense.total_expense)))
 
     # 6. 준비금
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 6/8: 준비금")
+    logger.debug(_sep)
     reserve = calc_reserve(mp, timing, decrement, assumptions.reserve)
+    logger.debug("[PROJ]   v_end shape=%s", reserve.v_end.shape)
 
     # 7. 할인
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 7/8: 할인")
+    logger.debug(_sep)
     discount = build_discount(
         timing,
         assumptions.interest,
         rate_shock=config.scenario.interest_rate_shock,
     )
+    logger.debug("[PROJ]   discount_factor shape=%s", discount.discount_factor.shape)
 
     # 8. 현가 계산
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PROJ] STEP 8/8: 현가 합산")
+    logger.debug(_sep)
     pv_premium = calc_present_value(premium.gross_premium, discount.discount_factor)
     pv_benefit = calc_present_value(benefit.total_benefit, discount.discount_factor)
     pv_expense = calc_present_value(expense.total_expense, discount.discount_factor)
     pv_net_cf = pv_premium - pv_benefit - pv_expense
+
+    for idx in range(min(mp.n_points, 3)):
+        logger.debug(
+            "[PROJ]   #%d  PV(prem)=%.0f  PV(ben)=%.0f  PV(exp)=%.0f  PV(net)=%.0f",
+            idx, pv_premium[idx], pv_benefit[idx], pv_expense[idx], pv_net_cf[idx],
+        )
 
     # debug 모드: 중간테이블 CSV 덤프
     if config.debug:
@@ -141,7 +191,10 @@ def run_projection(
             timing, decrement, premium, benefit, expense, reserve, discount,
         )
 
+    logger.debug("")
+    logger.debug("=" * 60)
     logger.info(f"프로젝션 완료: {mp.n_points}건")
+    logger.debug("=" * 60)
 
     return ProjectionResult(
         mp=mp,

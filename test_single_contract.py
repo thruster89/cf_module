@@ -1,15 +1,29 @@
 """
 단건(1 계약) end-to-end 테스트
-INFRC_IDNO=8833 1건만 로딩하여 cf_module 파이프라인을 실행하고,
+INFRC_IDNO 1건만 로딩하여 cf_module 파이프라인을 실행하고,
 기존 모듈(timing3, qx_rate_table, lapse, skew)과 결과를 비교한다.
+
+Usage:
+    python test_single_contract.py              # 기본값: 8833
+    python test_single_contract.py --idno 1234  # 특정 계약
 """
 
+import argparse
 import time
 import numpy as np
 
+# ── 0. 인자 파싱 ──
+parser = argparse.ArgumentParser(description="단건 계약 테스트")
+parser.add_argument("--idno", type=int, default=8833, help="INFRC_IDNO (기본값: 8833)")
+args = parser.parse_args()
+
+# ── 0-1. DEBUG 모드 활성화 ──
+from cf_module.utils.logger import enable_debug
+enable_debug()
+
 # ── 1. cf_module 파이프라인 실행 ──
 
-from cf_module.config import CFConfig, DBConfig, ContractParams, ProjectionConfig, BatchConfig, ScenarioConfig, OutputConfig
+from cf_module.config import CFConfig, DBConfig, RunsetParams, ProjectionConfig, BatchConfig, ScenarioConfig, OutputConfig
 from cf_module.io.reader import DataReader
 from cf_module.data.model_point import load_model_points
 from cf_module.data.assumptions import AssumptionLoader
@@ -19,7 +33,7 @@ DB_PATH = r"C:\Users\thrus\Downloads\VSOLN2\VSOLN2.vdb"
 
 config = CFConfig(
     db=DBConfig(db_type="sqlite", path=DB_PATH),
-    contract=ContractParams(infrc_seq=1, infrc_idno=760397, clos_ym="202309", assm_ym="202306"),
+    runset=RunsetParams(infrc_seq=1, infrc_idno=args.idno, clos_ym="202309", assm_ym="202306"),
     projection=ProjectionConfig(time_step="monthly", base_date="202309"),
     batch=BatchConfig(chunk_size=100_000),
     scenario=ScenarioConfig(),
@@ -29,7 +43,7 @@ config = CFConfig(
 )
 
 print("=" * 60)
-print("cf_module 단건 테스트: INFRC_IDNO=8833")
+print(f"cf_module 단건 테스트: INFRC_IDNO={args.idno}")
 print("=" * 60)
 
 # Reader 생성 + 쿼리 로딩
@@ -43,7 +57,7 @@ print("\n[1] MP 로딩 중...")
 mp = load_model_points(
     reader, config,
     query_name="II_INFRC_SINGLE",
-    params=(config.contract.infrc_seq, config.contract.infrc_idno),
+    params=config.runset.query_params_single,
 )
 print(f"    로딩 완료: {mp.n_points}건 ({time.time()-t0:.1f}s)")
 
@@ -62,7 +76,7 @@ print("\n[2] 가정 데이터 로딩 중...")
 t1 = time.time()
 loader = AssumptionLoader(reader, config)
 assumptions = loader.load_all(
-    params=config.contract.query_params_double,
+    params=config.runset.query_params_with_assm,
     mp_ids=mp.mp_ids,
     mp=mp,
 )

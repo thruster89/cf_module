@@ -90,9 +90,14 @@ class AssumptionKeyBuilder:
         """공통 마스터 테이블 1회 로딩"""
         if self._common_loaded:
             return
-        self._md_assm_kdcd = self.reader.fetch_data("MD_ASSM_KDCD", ())
-        self._ia_m_assm_driv = self.reader.fetch_data("IA_M_ASSM_DRIV", ())
-        self._exe_assm_grp_i = self.reader.fetch_data("EXE_ASSM_GRP_I", self.assm_grp_id)
+        logger.debug("[KEY] -- 공통 마스터 테이블 로딩 시작 --")
+        self._md_assm_kdcd = self.reader.fetch_data("MD_ASSM_KDCD", {})
+        self._ia_m_assm_driv = self.reader.fetch_data("IA_M_ASSM_DRIV", {})
+        self._exe_assm_grp_i = self.reader.fetch_data(
+            "EXE_ASSM_GRP_I", {"assm_grp_id": self.assm_grp_id[0]}
+        )
+        logger.debug("[KEY] MD_ASSM_KDCD: %d행, IA_M_ASSM_DRIV: %d행, EXE_ASSM_GRP_I: %d행",
+                     len(self._md_assm_kdcd), len(self._ia_m_assm_driv), len(self._exe_assm_grp_i))
         self._common_loaded = True
 
     def resolve_driver_config(self, assm_type_name: str) -> DriverResolved:
@@ -104,6 +109,7 @@ class AssumptionKeyBuilder:
         Returns:
             DriverResolved
         """
+        logger.debug("[KEY] -- resolve_driver_config('%s') 시작 --", assm_type_name)
         self._ensure_common_tables()
         cfg = ASSM_TYPE_CONFIG[assm_type_name]
 
@@ -115,6 +121,7 @@ class AssumptionKeyBuilder:
 
         # ASSM_FILE_ID 결정 (원본 타입 유지 — str)
         assm_file_id = self._exe_assm_grp_i[cfg["file_id_col"]].values[0]
+        logger.debug("[KEY] ASSM_KDCD=%s, ASSM_FILE_ID=%s (from %s)", assm_kdcd_raw, assm_file_id, cfg["file_id_col"])
 
         # 드라이버 필터링 (타입 일치 보장)
         driv_df = self._ia_m_assm_driv[
@@ -122,6 +129,7 @@ class AssumptionKeyBuilder:
             & (self._ia_m_assm_driv["ASSM_FILE_ID"] == assm_file_id)
         ]
         driv_arr = driv_df.to_numpy()
+        logger.debug("[KEY] 드라이버 필터: %d행 매칭", len(driv_df))
 
         driv_key_prod = driv_arr[:, 5] if driv_arr.shape[0] > 0 else np.array([])
         driv_key_rsk = driv_arr[:, 7] if (cfg["has_rsk_key"] and driv_arr.shape[0] > 0) else np.array([])
@@ -129,9 +137,13 @@ class AssumptionKeyBuilder:
 
         # ETC 키 매핑 로딩
         etc_key_df = self.reader.fetch_data(
-            "IA_M_ETC_ASSM_KEY", (int(assm_kdcd_raw), str(assm_file_id))
+            "IA_M_ETC_ASSM_KEY",
+            {"assm_kdcd": int(assm_kdcd_raw), "assm_file_id": str(assm_file_id)},
         )
         etc_arr = etc_key_df.to_numpy() if not etc_key_df.empty else np.zeros((0, 6))
+
+        logger.debug("[KEY] ETC 키 매핑: %d건", len(etc_arr))
+        logger.debug("[KEY] -- resolve_driver_config('%s') 완료 --", assm_type_name)
 
         return DriverResolved(
             assm_kdcd=str(assm_kdcd_raw),
@@ -161,9 +173,13 @@ class AssumptionKeyBuilder:
         unique_prod = np.unique(prod_cd)
         all_prod_grp = []
         for pc in unique_prod:
-            result_tuple = (int(resolved.assm_kdcd), resolved.assm_file_id, str(pc))
+            prod_params = {
+                "assm_kdcd": int(resolved.assm_kdcd),
+                "assm_file_id": resolved.assm_file_id,
+                "prod_cd": str(pc),
+            }
             try:
-                df = self.reader.fetch_data("IA_M_PROD_GRP", result_tuple)
+                df = self.reader.fetch_data("IA_M_PROD_GRP", prod_params)
                 all_prod_grp.append(df.to_numpy())
             except Exception:
                 pass
@@ -200,9 +216,12 @@ class AssumptionKeyBuilder:
         Returns:
             위험 카테고리 키 리스트 (n_risks,)
         """
-        result_tuple = (int(resolved.assm_kdcd), resolved.assm_file_id)
+        rsk_params = {
+            "assm_kdcd": int(resolved.assm_kdcd),
+            "assm_file_id": resolved.assm_file_id,
+        }
         try:
-            rsk_cat_arr = self.reader.fetch_data("IA_M_RSK_CAT", result_tuple).to_numpy()
+            rsk_cat_arr = self.reader.fetch_data("IA_M_RSK_CAT", rsk_params).to_numpy()
         except Exception:
             return [None] * len(rsk_rt_cd_list)
 
@@ -332,6 +351,8 @@ class AssumptionKeyBuilder:
             resolved.assm_file_id, prod_keys, etc_keys,
             pay_type=pay_type, rsk_keys=rsk_keys,
         )
+        logger.debug("[KEY] build_keys_for_type('%s') → %d개 키 생성. 첫번째: %s",
+                     assm_type_name, len(keys), keys[0] if len(keys) > 0 else "(empty)")
         return keys, resolved
 
 

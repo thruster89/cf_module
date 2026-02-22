@@ -112,7 +112,7 @@ def load_model_points(
     reader: DataReader,
     config: CFConfig,
     query_name: str = "II_INFRC",
-    params: Optional[tuple] = None,
+    params: Optional[dict] = None,
     csv_path: Optional[str] = None,
 ) -> ModelPointSet:
     """Model Point를 로딩하고 정규화한다.
@@ -133,12 +133,14 @@ def load_model_points(
         df = reader.read_csv(csv_path)
     else:
         logger.info(f"DB에서 MP 로딩: {query_name}")
-        df = reader.fetch_data(query_name, params or ())
+        df = reader.fetch_data(query_name, params or {})
 
     logger.info(f"로딩 완료: {len(df)}건")
 
     # 컬럼명 정규화
+    logger.debug("[MP] 원본 컬럼(%d개): %s", len(df.columns), list(df.columns))
     df = _normalize_columns(df)
+    logger.debug("[MP] 정규화 후 컬럼: %s", list(df.columns))
 
     # 검증
     _validate(df)
@@ -165,7 +167,7 @@ def load_model_points(
     # RSK_RT_DIV_VAL1~10 추출 (n_points, 10)
     rsk_rt_div_vals = _extract_div_vals(df, RSK_RT_DIV_VAL_COLS)
 
-    return ModelPointSet(
+    mp = ModelPointSet(
         df=df,
         n_points=len(df),
         mp_ids=df["mp_id"].to_numpy(),
@@ -184,6 +186,22 @@ def load_model_points(
         assm_div_vals=assm_div_vals,
         rsk_rt_div_vals=rsk_rt_div_vals,
     )
+
+    # DEBUG: 단건 상세 정보
+    for i in range(min(mp.n_points, 3)):
+        logger.debug(
+            "[MP] #%d  mp_id=%s  PROD=%s  SEX=%s  AGE=%d  BTERM=%d  PTERM=%d  "
+            "PREM=%.0f  SA=%.0f  CLS=%s  COV=%s  CTR_YM=%s",
+            i, mp.mp_ids[i], mp.product_cd[i], mp.sex_cd[i],
+            mp.age_at_entry[i], mp.bterm[i], mp.pterm[i],
+            mp.premium[i], mp.sum_assured[i], cls_cd[i], cov_cd[i], mp.ctr_ym[i],
+        )
+    if assm_div_vals is not None and mp.n_points > 0:
+        logger.debug("[MP] ASSM_DIV_VAL[0]: %s", list(assm_div_vals[0]))
+    if rsk_rt_div_vals is not None and mp.n_points > 0:
+        logger.debug("[MP] RSK_RT_DIV_VAL[0]: %s", list(rsk_rt_div_vals[0]))
+
+    return mp
 
 
 def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:

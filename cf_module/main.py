@@ -29,10 +29,11 @@ import numpy as np
 import pandas as pd
 
 from cf_module.config import (
+    VALID_RUN_MODES,
     VALID_TARGETS,
     BatchConfig,
     CFConfig,
-    ContractParams,
+    RunsetParams,
     DBConfig,
     OutputConfig,
     ProjectionConfig,
@@ -136,24 +137,44 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="디버그 모드: 단건 MP에 대해 7단계 중간테이블을 CSV로 출력",
     )
+    parser.add_argument(
+        "--run-mode",
+        choices=sorted(VALID_RUN_MODES),
+        default="valuation",
+        help="실행 모드 (기본: valuation). pricing 모드는 예정기초(II_*/IP_*/IR_*)만 사용",
+    )
 
     return parser.parse_args()
 
 
 def config_from_args(args: argparse.Namespace) -> CFConfig:
     """CLI 인자로부터 CFConfig를 생성한다."""
+    run_mode = getattr(args, "run_mode", "valuation")
     targets = args.target if args.target else ["ifrs17", "kics", "pricing"]
+
+    # Pricing 모드: run_targets에 "pricing" 자동 포함
+    if run_mode == "pricing" and "pricing" not in targets:
+        targets.append("pricing")
+
+    # Pricing 모드이고 --time-step 미지정 시 기본값 "yearly"
+    time_step = args.time_step
+    if run_mode == "pricing" and time_step == "monthly":
+        # argparse default가 "monthly"이므로 사용자가 명시하지 않은 경우만 변경
+        # sys.argv를 확인하여 사용자가 명시적으로 --time-step을 지정했는지 판별
+        import sys
+        if "--time-step" not in sys.argv:
+            time_step = "yearly"
 
     return CFConfig(
         db=DBConfig(
             db_type=args.db_type,
             path=args.db_path or "",
         ),
-        contract=ContractParams(
+        runset=RunsetParams(
             clos_ym=args.base_date,
         ),
         projection=ProjectionConfig(
-            time_step=args.time_step,
+            time_step=time_step,
             base_date=args.base_date,
         ),
         batch=BatchConfig(
@@ -168,6 +189,7 @@ def config_from_args(args: argparse.Namespace) -> CFConfig:
             output_format=args.output_format,
         ),
         run_targets=targets,
+        run_mode=run_mode,
         debug=getattr(args, "debug", False),
     )
 
@@ -280,9 +302,14 @@ def run_full_pipeline(
         config = CFConfig()
     config.validate()
 
+    if config.debug:
+        from cf_module.utils.logger import enable_debug
+        enable_debug()
+
     targets = config.run_targets
 
     logger.info("=== CF Module 실행 시작 ===")
+    logger.info(f"  실행모드  : {config.run_mode}")
     logger.info(f"  시나리오  : {config.scenario.scenario_id}")
     logger.info(f"  시간단위  : {config.projection.time_step}")
     logger.info(f"  실행대상  : {', '.join(targets)}")
@@ -302,12 +329,12 @@ def run_full_pipeline(
         if mp is None:
             mp = load_model_points(
                 reader_instance, config,
-                params=config.contract.query_params,
+                params=config.runset.query_params,
             )
         if assumptions is None:
             loader = AssumptionLoader(reader_instance, config)
             assumptions = loader.load_all(
-                params=config.contract.query_params_double,
+                params=config.runset.query_params_with_assm,
                 mp_ids=mp.mp_ids,
                 mp=mp,
             )
@@ -370,11 +397,13 @@ if __name__ == "__main__":
     use_sample = args.sample is not None or not args.db_path
     sample_n = args.sample if args.sample else 100
 
-    # debug 모드: sample_n을 1로 강제
+    # debug 모드: sample_n을 1로 강제 + DEBUG 로깅 활성화
     if config.debug:
+        from cf_module.utils.logger import enable_debug
+        enable_debug()
         sample_n = 1
         use_sample = True
-        logger.info("debug 모드: sample_n=1로 강제 설정")
+        logger.info("debug 모드: sample_n=1, DEBUG 로깅 활성화")
 
     results = run_full_pipeline(
         config=config,

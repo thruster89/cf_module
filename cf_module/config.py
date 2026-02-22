@@ -10,6 +10,9 @@ from typing import List, Optional
 # 지원하는 런셋(산출 목적) 목록
 VALID_TARGETS = {"ifrs17", "kics", "pricing"}
 
+# 지원하는 실행 모드
+VALID_RUN_MODES = {"valuation", "pricing"}
+
 
 @dataclass
 class DBConfig:
@@ -26,24 +29,35 @@ class DBConfig:
 
 
 @dataclass
-class ContractParams:
-    """계약 기본 파라미터 (기존 conn.py 역할)"""
+class RunsetParams:
+    """실행셋(Runset) 파라미터 — 계약 범위 + 가정 세트 설정"""
     exe_setup_id: tuple = ("sample1",)
     clos_ym: str = "202309"          # 결산년월 (yyyymm)
     assm_ym: str = "202306"          # 가정년월
     assm_grp_id: tuple = ("AGR06328",)
     infrc_seq: int = 1               # conn.py의 II_INFRC (계약 구분자)
     infrc_idno: int = 8833           # conn.py의 INFRC_IDNO (계약 ID 번호)
+    idno_start: Optional[int] = None  # 범위 시작 (None이면 infrc_idno)
+    idno_end: Optional[int] = None    # 범위 끝 (None이면 infrc_idno)
 
     @property
-    def query_params(self) -> tuple:
-        """II_INFRC 등 2-파라미터 쿼리용"""
-        return (self.infrc_seq, self.infrc_idno)
+    def query_params(self) -> dict:
+        """범위 쿼리용 (II_INFRC BETWEEN)"""
+        return {
+            "infrc_seq": self.infrc_seq,
+            "idno_start": self.idno_start if self.idno_start is not None else self.infrc_idno,
+            "idno_end": self.idno_end if self.idno_end is not None else self.infrc_idno,
+        }
 
     @property
-    def query_params_double(self) -> tuple:
-        """IR_RSKRT_CHR 등 4-파라미터 쿼리용 (UNION ALL)"""
-        return (self.infrc_seq, self.infrc_idno, self.infrc_seq, self.infrc_idno)
+    def query_params_single(self) -> dict:
+        """단건 조회용 (II_INFRC_SINGLE)"""
+        return {"infrc_seq": self.infrc_seq, "infrc_idno": self.infrc_idno}
+
+    @property
+    def query_params_with_assm(self) -> dict:
+        """가정년월 포함 (IR_RSKRT_CHR 등)"""
+        return {**self.query_params, "assm_ym": self.assm_ym}
 
 
 @dataclass
@@ -88,18 +102,21 @@ class OutputConfig:
 class CFConfig:
     """CF Module 통합 설정"""
     db: DBConfig = field(default_factory=DBConfig)
-    contract: ContractParams = field(default_factory=ContractParams)
+    runset: RunsetParams = field(default_factory=RunsetParams)
     projection: ProjectionConfig = field(default_factory=ProjectionConfig)
     batch: BatchConfig = field(default_factory=BatchConfig)
     scenario: ScenarioConfig = field(default_factory=ScenarioConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
 
-    # 쿼리 정의 파일 경로
-    queries_path: str = "queries.json"
+    # 쿼리 정의 경로 (디렉토리 또는 .json 파일)
+    queries_path: str = "queries"
 
     # 실행 대상 런셋 (기본: 전부)
     # "ifrs17", "kics", "pricing" 중 선택
     run_targets: List[str] = field(default_factory=lambda: ["ifrs17", "kics", "pricing"])
+
+    # 실행 모드: "valuation" (기본) | "pricing" (예정기초만 사용)
+    run_mode: str = "valuation"
 
     # 디버그 모드: 단건 MP 중간테이블 CSV 출력
     debug: bool = False
@@ -108,8 +125,18 @@ class CFConfig:
     def is_monthly(self) -> bool:
         return self.projection.time_step == "monthly"
 
+    @property
+    def is_pricing(self) -> bool:
+        """Pricing 모드 여부"""
+        return self.run_mode == "pricing"
+
     def validate(self) -> None:
         """설정값 유효성 검증"""
+        if self.run_mode not in VALID_RUN_MODES:
+            raise ValueError(
+                f"잘못된 run_mode: {self.run_mode!r}. "
+                f"허용값: {VALID_RUN_MODES}"
+            )
         invalid = set(self.run_targets) - VALID_TARGETS
         if invalid:
             raise ValueError(
