@@ -77,8 +77,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--time-step",
         choices=["monthly", "yearly"],
-        default="monthly",
-        help="시간축 단위 (기본: monthly)",
+        default=None,
+        help="시간축 단위 (기본: pricing 단독 시 yearly, 그 외 monthly)",
     )
     parser.add_argument(
         "--db-path",
@@ -145,6 +145,17 @@ def config_from_args(args: argparse.Namespace) -> CFConfig:
     """CLI 인자로부터 CFConfig를 생성한다."""
     targets = args.target if args.target else ["ifrs17", "kics", "pricing"]
 
+    # time_step: 명시하지 않은 경우 타겟별 자동 결정
+    # pricing 단독이면 yearly, 그 외 monthly
+    # (validate()에서 pricing 단독 시 monthly → yearly 보정도 하지만,
+    #  CLI 도움말과 로그 메시지가 처음부터 올바른 값을 보이도록 여기서도 결정)
+    if args.time_step is not None:
+        time_step = args.time_step
+    elif set(targets) == {"pricing"}:
+        time_step = "yearly"
+    else:
+        time_step = "monthly"
+
     return CFConfig(
         db=DBConfig(
             db_type=args.db_type,
@@ -154,7 +165,7 @@ def config_from_args(args: argparse.Namespace) -> CFConfig:
             clos_ym=args.base_date,
         ),
         projection=ProjectionConfig(
-            time_step=args.time_step,
+            time_step=time_step,
             base_date=args.base_date,
         ),
         batch=BatchConfig(
@@ -287,6 +298,8 @@ def run_full_pipeline(
     logger.info(f"  시나리오  : {config.scenario.scenario_id}")
     logger.info(f"  시간단위  : {config.projection.time_step}")
     logger.info(f"  실행대상  : {', '.join(targets)}")
+    if config.skip_assumptions:
+        logger.info("  가정 로딩 : 스킵 (pricing 단독 모드)")
 
     # 2. 데이터 로딩
     reader_instance = None
@@ -295,8 +308,12 @@ def run_full_pipeline(
             mp = create_sample_model_points(sample_n)
             logger.info(f"  샘플 MP  : {mp.n_points}건 생성")
         if assumptions is None:
-            assumptions = create_sample_assumptions(n_points=mp.n_points)
-            logger.info("  샘플 가정 : 생성 완료")
+            if config.skip_assumptions:
+                assumptions = create_sample_assumptions(n_points=mp.n_points)
+                logger.info("  샘플 가정 : 최소 기본값 사용 (pricing 단독 모드)")
+            else:
+                assumptions = create_sample_assumptions(n_points=mp.n_points)
+                logger.info("  샘플 가정 : 생성 완료")
     else:
         reader_instance = DataReader(config.db)
         reader_instance.load_queries(config.queries_path)
@@ -306,12 +323,17 @@ def run_full_pipeline(
                 params=config.contract.base_params,
             )
         if assumptions is None:
-            loader = AssumptionLoader(reader_instance, config)
-            assumptions = loader.load_all(
-                params=config.contract.assm_params,
-                mp_ids=mp.mp_ids,
-                mp=mp,
-            )
+            if config.skip_assumptions:
+                # pricing 단독: DB 가정 로딩 스킵, 기본 샘플 가정 사용
+                assumptions = create_sample_assumptions(n_points=mp.n_points)
+                logger.info("  가정 로딩 : DB 스킵, 기본 샘플 사용 (pricing 단독 모드)")
+            else:
+                loader = AssumptionLoader(reader_instance, config)
+                assumptions = loader.load_all(
+                    params=config.contract.assm_params,
+                    mp_ids=mp.mp_ids,
+                    mp=mp,
+                )
 
     # 2.5. 가정 사전 해석 (배치 병렬 처리 활성화)
     pre_resolved = None
