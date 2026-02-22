@@ -303,12 +303,12 @@ def run_full_pipeline(
         if mp is None:
             mp = load_model_points(
                 reader_instance, config,
-                params=config.contract.query_params,
+                params=config.contract.base_params,
             )
         if assumptions is None:
             loader = AssumptionLoader(reader_instance, config)
             assumptions = loader.load_all(
-                params=config.contract.query_params_double,
+                params=config.contract.assm_params,
                 mp_ids=mp.mp_ids,
                 mp=mp,
             )

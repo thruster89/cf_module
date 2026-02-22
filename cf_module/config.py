@@ -33,17 +33,22 @@ class ContractParams:
     assm_ym: str = "202306"          # 가정년월
     assm_grp_id: tuple = ("AGR06328",)
     infrc_seq: int = 1               # conn.py의 II_INFRC (계약 구분자)
-    infrc_idno: int = 8833           # conn.py의 INFRC_IDNO (계약 ID 번호)
+    idno_start: int = 0              # INFRC_IDNO 범위 시작 (배치 로딩)
+    idno_end: int = 999_999_999      # INFRC_IDNO 범위 끝 (배치 로딩)
 
     @property
-    def query_params(self) -> tuple:
-        """II_INFRC 등 2-파라미터 쿼리용"""
-        return (self.infrc_seq, self.infrc_idno)
+    def base_params(self) -> dict:
+        """infrc_seq + IDNO 범위 기본 파라미터"""
+        return {
+            "infrc_seq": self.infrc_seq,
+            "idno_start": self.idno_start,
+            "idno_end": self.idno_end,
+        }
 
     @property
-    def query_params_double(self) -> tuple:
-        """IR_RSKRT_CHR 등 4-파라미터 쿼리용 (UNION ALL)"""
-        return (self.infrc_seq, self.infrc_idno, self.infrc_seq, self.infrc_idno)
+    def assm_params(self) -> dict:
+        """가정 쿼리용 파라미터 (base + assm_ym)"""
+        return {**self.base_params, "assm_ym": self.assm_ym}
 
 
 @dataclass
@@ -94,8 +99,8 @@ class CFConfig:
     scenario: ScenarioConfig = field(default_factory=ScenarioConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
 
-    # 쿼리 정의 파일 경로
-    queries_path: str = "queries.json"
+    # 쿼리 정의 경로 (디렉터리 또는 JSON 파일)
+    queries_path: str = "queries"
 
     # 실행 대상 런셋 (기본: 전부)
     # "ifrs17", "kics", "pricing" 중 선택

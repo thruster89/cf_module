@@ -90,9 +90,11 @@ class AssumptionKeyBuilder:
         """공통 마스터 테이블 1회 로딩"""
         if self._common_loaded:
             return
-        self._md_assm_kdcd = self.reader.fetch_data("MD_ASSM_KDCD", ())
-        self._ia_m_assm_driv = self.reader.fetch_data("IA_M_ASSM_DRIV", ())
-        self._exe_assm_grp_i = self.reader.fetch_data("EXE_ASSM_GRP_I", self.assm_grp_id)
+        self._md_assm_kdcd = self.reader.fetch_data("MD_ASSM_KDCD", {})
+        self._ia_m_assm_driv = self.reader.fetch_data("IA_M_ASSM_DRIV", {})
+        self._exe_assm_grp_i = self.reader.fetch_data(
+            "EXE_ASSM_GRP_I", {"assm_grp_id": self.assm_grp_id[0]},
+        )
         self._common_loaded = True
 
     def resolve_driver_config(self, assm_type_name: str) -> DriverResolved:
@@ -129,7 +131,8 @@ class AssumptionKeyBuilder:
 
         # ETC 키 매핑 로딩
         etc_key_df = self.reader.fetch_data(
-            "IA_M_ETC_ASSM_KEY", (int(assm_kdcd_raw), str(assm_file_id))
+            "IA_M_ETC_ASSM_KEY",
+            {"assm_kdcd": int(assm_kdcd_raw), "assm_file_id": str(assm_file_id)},
         )
         etc_arr = etc_key_df.to_numpy() if not etc_key_df.empty else np.zeros((0, 6))
 
@@ -161,9 +164,13 @@ class AssumptionKeyBuilder:
         unique_prod = np.unique(prod_cd)
         all_prod_grp = []
         for pc in unique_prod:
-            result_tuple = (int(resolved.assm_kdcd), resolved.assm_file_id, str(pc))
+            prod_params = {
+                "assm_kdcd": int(resolved.assm_kdcd),
+                "assm_file_id": resolved.assm_file_id,
+                "prod_cd": str(pc),
+            }
             try:
-                df = self.reader.fetch_data("IA_M_PROD_GRP", result_tuple)
+                df = self.reader.fetch_data("IA_M_PROD_GRP", prod_params)
                 all_prod_grp.append(df.to_numpy())
             except Exception:
                 pass
@@ -200,9 +207,12 @@ class AssumptionKeyBuilder:
         Returns:
             위험 카테고리 키 리스트 (n_risks,)
         """
-        result_tuple = (int(resolved.assm_kdcd), resolved.assm_file_id)
+        rsk_params = {
+            "assm_kdcd": int(resolved.assm_kdcd),
+            "assm_file_id": resolved.assm_file_id,
+        }
         try:
-            rsk_cat_arr = self.reader.fetch_data("IA_M_RSK_CAT", result_tuple).to_numpy()
+            rsk_cat_arr = self.reader.fetch_data("IA_M_RSK_CAT", rsk_params).to_numpy()
         except Exception:
             return [None] * len(rsk_rt_cd_list)
 
