@@ -116,7 +116,7 @@ def load_model_points(
     reader: DataReader,
     config: CFConfig,
     query_name: str = "II_INFRC",
-    params: Optional[tuple] = None,
+    params: Optional[dict] = None,
     csv_path: Optional[str] = None,
 ) -> ModelPointSet:
     """Model Point를 로딩하고 정규화한다.
@@ -142,7 +142,7 @@ def load_model_points(
 
     # DB 로딩: fetch_numpy()로 pandas 중간단계 제거
     logger.info(f"DB에서 MP 로딩: {query_name}")
-    data = reader.fetch_numpy(query_name, params or ())
+    data = reader.fetch_numpy(query_name, params or {})
     n_rows = len(next(iter(data.values()))) if data else 0
     logger.info(f"로딩 완료: {n_rows}건")
 

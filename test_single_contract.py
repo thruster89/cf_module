@@ -19,7 +19,10 @@ DB_PATH = r"C:\Users\thrus\Downloads\VSOLN2\VSOLN2.vdb"
 
 config = CFConfig(
     db=DBConfig(db_type="sqlite", path=DB_PATH),
-    contract=ContractParams(infrc_seq=1, infrc_idno=760397, clos_ym="202309", assm_ym="202306"),
+    contract=ContractParams(
+        infrc_seq=1, idno_start=760397, idno_end=760397,
+        clos_ym="202309", assm_ym="202306",
+    ),
     projection=ProjectionConfig(time_step="monthly", base_date="202309"),
     batch=BatchConfig(chunk_size=100_000),
     scenario=ScenarioConfig(),
@@ -43,7 +46,7 @@ print("\n[1] MP 로딩 중...")
 mp = load_model_points(
     reader, config,
     query_name="II_INFRC_SINGLE",
-    params=(config.contract.infrc_seq, config.contract.infrc_idno),
+    params={"infrc_seq": config.contract.infrc_seq, "infrc_idno": config.contract.idno_start},
 )
 print(f"    로딩 완료: {mp.n_points}건 ({time.time()-t0:.1f}s)")
 
@@ -62,7 +65,7 @@ print("\n[2] 가정 데이터 로딩 중...")
 t1 = time.time()
 loader = AssumptionLoader(reader, config)
 assumptions = loader.load_all(
-    params=config.contract.query_params_double,
+    params=config.contract.assm_params,
     mp_ids=mp.mp_ids,
     mp=mp,
 )

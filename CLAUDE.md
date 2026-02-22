@@ -82,7 +82,7 @@ cf_module/
 ### Data Flow
 
 ```
-config.py (CFConfig) + queries.json (SQL 정의)
+config.py (CFConfig) + queries/*.sql (개별 SQL 파일, named parameter)
     → reader.py (DataReader: fetch_numpy / fetch_data)
     → model_point.py (numpy dict → ModelPointSet)
     → assumptions.py (numpy dict → AssumptionSet)
@@ -98,8 +98,11 @@ config.py (CFConfig) + queries.json (SQL 정의)
   - `fetch_data(query_name, params)` → `pd.DataFrame` (호환용)
   - `fetch_arrow(query_name, params)` → `pyarrow.Table` (DuckDB 전용)
   - DuckDB `_execute_duckdb`: `fetchnumpy()` → `pd.DataFrame()` (블록 통합 생략)
-- **queries.json** — 모든 SQL 쿼리를 JSON으로 관리. 키 = 테이블명 (II_INFRC, IR_RSKRT_CHR 등)
+  - named parameter 지원: `:name` → SQLite 네이티브, DuckDB `$N` 자동 변환
+- **queries/** — 개별 `.sql` 파일로 쿼리 관리. 파일명 = 쿼리 이름. named parameter(`:name`) 사용
 - **config.py** — `DBConfig(db_type, path)`: db_type은 `"duckdb"` 또는 `"sqlite"`
+  - `ContractParams.base_params` → `{"infrc_seq", "idno_start", "idno_end"}` dict
+  - `ContractParams.assm_params` → base_params + `assm_ym` (가정 쿼리용)
 
 ### Data Loading (성능 최적화)
 

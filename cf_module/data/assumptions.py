@@ -151,14 +151,14 @@ class AssumptionLoader:
 
     def load_all(
         self,
-        params: Optional[tuple] = None,
+        params: Optional[dict] = None,
         mp_ids: Optional[np.ndarray] = None,
         mp: Optional[Any] = None,
     ) -> AssumptionSet:
         """전체 가정 데이터를 로딩한다.
 
         Args:
-            params: 쿼리 파라미터
+            params: 쿼리 파라미터 (named parameter dict)
             mp_ids: MP ID 배열 (준비금 정렬용)
             mp: ModelPointSet (DB 모드에서 가정 키 구축에 사용)
         """
@@ -185,19 +185,16 @@ class AssumptionLoader:
             beprd_raw_keys=beprd_raw_keys,
         )
 
-    def _load_mortality(self, params: Optional[tuple]) -> MortalityTable:
+    def _load_mortality(self, params: Optional[dict]) -> MortalityTable:
         """위험률 데이터를 로딩한다.
 
-        IP_R_RSKRT_C (상품별 위험률 코드) → IR_RSKRT_CHR (위험률 특성)
-        → IR_RSKRT_VAL (위험률 값)
-
-        Note: IR_RSKRT_CHR은 4-파라미터(parametersd), IR_RSKRT_VAL은 2-파라미터(parameters)
+        IR_RSKRT_CHR (위험률 특성) → IR_RSKRT_VAL (위험률 값)
+        named parameter로 동일 dict를 양쪽에 전달한다.
         """
         logger.info("위험률 로딩")
 
-        # IR_RSKRT_CHR: 4-파라미터 (UNION ALL 쿼리)
         try:
-            data_chr = self.reader.fetch_numpy("IR_RSKRT_CHR", params or ())
+            data_chr = self.reader.fetch_numpy("IR_RSKRT_CHR", params or {})
             df_chr = pd.DataFrame(data_chr)
         except (KeyError, Exception):
             logger.warning("IR_RSKRT_CHR 쿼리 실패, 빈 위험률 테이블 반환")
@@ -209,10 +206,8 @@ class AssumptionLoader:
                 div_keys=np.array([]),
             )
 
-        # IR_RSKRT_VAL: 2-파라미터 (params의 앞쪽 2개만 사용)
-        val_params = params[:2] if params and len(params) >= 2 else params
         try:
-            data_val = self.reader.fetch_numpy("IR_RSKRT_VAL", val_params or ())
+            data_val = self.reader.fetch_numpy("IR_RSKRT_VAL", params or {})
             df_val = pd.DataFrame(data_val)
         except (KeyError, Exception):
             df_val = pd.DataFrame()
@@ -290,18 +285,18 @@ class AssumptionLoader:
 
         return rates
 
-    def _load_lapse(self, params: Optional[tuple]) -> LapseTable:
+    def _load_lapse(self, params: Optional[dict]) -> LapseTable:
         """해약률 데이터를 로딩한다."""
         logger.info("해약률 로딩")
 
         try:
-            data_trmnat = self.reader.fetch_numpy("IA_T_TRMNAT_RT", ())
+            data_trmnat = self.reader.fetch_numpy("IA_T_TRMNAT_RT", {})
         except (KeyError, Exception):
             logger.warning("IA_T_TRMNAT_RT 쿼리 실패, 빈 해약률 테이블 반환")
             return LapseTable()
 
         try:
-            data_driver = self.reader.fetch_numpy("IA_M_ASSM_DRIV", ())
+            data_driver = self.reader.fetch_numpy("IA_M_ASSM_DRIV", {})
         except (KeyError, Exception):
             data_driver = {}
 
@@ -349,26 +344,26 @@ class AssumptionLoader:
             raw_keys=raw_keys_np,
         )
 
-    def _load_expense(self, params: Optional[tuple]) -> ExpenseTable:
+    def _load_expense(self, params: Optional[dict]) -> ExpenseTable:
         """사업비율 데이터를 로딩한다."""
         logger.info("사업비율 로딩")
         # 사업비율은 별도 가정 테이블에서 로딩
         # 현재는 빈 테이블 반환 (향후 확장)
         return ExpenseTable()
 
-    def _load_interest(self, params: Optional[tuple]) -> InterestRate:
+    def _load_interest(self, params: Optional[dict]) -> InterestRate:
         """금리 커브를 로딩한다."""
         logger.info("금리 로딩")
         # 금리 커브는 별도 테이블/파일에서 로딩
         # 현재는 빈 금리 반환 (향후 확장)
         return InterestRate()
 
-    def _load_skew(self, params: Optional[tuple]) -> SkewTable:
+    def _load_skew(self, params: Optional[dict]) -> SkewTable:
         """왜도 데이터를 로딩한다."""
         logger.info("왜도 로딩")
 
         try:
-            data_skew = self.reader.fetch_numpy("IA_T_SKEW", ())
+            data_skew = self.reader.fetch_numpy("IA_T_SKEW", {})
         except (KeyError, Exception):
             logger.warning("IA_T_SKEW 쿼리 실패, 빈 왜도 테이블 반환")
             return SkewTable()
@@ -398,7 +393,7 @@ class AssumptionLoader:
 
         return SkewTable(rates=rates, raw_data=raw_data_np, raw_keys=raw_keys_np)
 
-    def _load_reserve(self, params: Optional[tuple], mp_ids: Optional[np.ndarray] = None) -> ReserveTable:
+    def _load_reserve(self, params: Optional[dict], mp_ids: Optional[np.ndarray] = None) -> ReserveTable:
         """준비금(V) 테이블을 로딩한다.
 
         DB에서 vend_rsvamt1 ~ vend_rsvamt120 pivot 컬럼을 읽어
@@ -408,7 +403,7 @@ class AssumptionLoader:
         max_years = 120
 
         try:
-            data = self.reader.fetch_numpy("II_RSVAMT_BAS", params or ())
+            data = self.reader.fetch_numpy("II_RSVAMT_BAS", params or {})
         except (KeyError, Exception):
             logger.warning("II_RSVAMT_BAS 쿼리 실패, 빈 준비금 테이블 반환")
             n = len(mp_ids) if mp_ids is not None else 0
@@ -456,7 +451,7 @@ class AssumptionLoader:
 
         return ReserveTable(v_end=v_end, max_years=max_years)
 
-    def _load_beprd_defry_rt(self, params: Optional[tuple]):
+    def _load_beprd_defry_rt(self, params: Optional[dict]):
         """경과년도별 지급률을 로딩한다.
 
         Returns:
@@ -465,7 +460,7 @@ class AssumptionLoader:
         logger.info("경과년도별 지급률 로딩")
 
         try:
-            data_beprd = self.reader.fetch_numpy("IA_R_BEPRD_DEFRY_RT", ())
+            data_beprd = self.reader.fetch_numpy("IA_R_BEPRD_DEFRY_RT", {})
         except (KeyError, Exception):
             logger.warning("IA_R_BEPRD_DEFRY_RT 쿼리 실패, 빈 dict 반환")
             return {}, None, None
