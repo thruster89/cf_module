@@ -5,4 +5,6 @@ CF Module - 보험 Cash Flow 프로젝션 엔진
 IFRS17 (BEL/RA/CSM), K-ICS (지급여력), Pricing 등 다목적 지원
 """
 
-__version__ = "0.1.0"
+from pathlib import Path
+
+__version__ = (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
