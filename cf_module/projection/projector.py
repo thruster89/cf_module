@@ -65,6 +65,7 @@ class ProjectionResult:
     pv_benefit: np.ndarray
     pv_expense: np.ndarray
     pv_net_cf: np.ndarray
+    pricing_result: Optional['PricingResult'] = None
 
 
 def run_projection(
@@ -101,13 +102,200 @@ def run_projection(
                  mp.n_points, config.run_mode, config.projection.time_step)
     logger.debug("=" * 60)
 
+    # ── Pricing 모드: 기수표 기반 파이프라인 ──
+    if config.is_pricing:
+        return _run_pricing_pipeline(mp, assumptions, config, reader)
+
+    # ── Valuation 모드: 기존 8단계 파이프라인 ──
+    return _run_valuation_pipeline(mp, assumptions, config, reader)
+
+
+def _run_pricing_pipeline(
+    mp: ModelPointSet,
+    assumptions: AssumptionSet,
+    config: CFConfig,
+    reader: Optional[DataReader] = None,
+) -> ProjectionResult:
+    """Pricing 모드 파이프라인
+
+    기수표(lx, Dx, Nx, Cx, Mx)를 먼저 구축하고,
+    순보험료(P), 준비금(V), 영업보험료(G)를 산출한다.
+
+    Steps:
+        1. 위험률 구축 (qx_exit, qx_benefit)
+        2. 기수표 구축 (CommutationTable)
+        3. 순보험료 P + 준비금 V
+        4. 영업보험료 G
+    """
+    _sep = "-" * 60
+    from cf_module.calc.commutation import (
+        build_qx_from_inception, build_commutation_table,
+        calc_net_premium, check_has_maturity,
+        calc_gross_premium, get_acq_amort_period,
+    )
+
+    exp_int = assumptions.expected_interest
+    if exp_int is None:
+        raise ValueError("Pricing 모드: 예정이율(expected_interest) 없음")
+
+    flat_rate = exp_int.get_flat_rate()
+    if flat_rate is None:
+        flat_rate = float(exp_int.rates[0])
+        logger.debug("[PRICING]   3단계 이율 → 1단계(%.4f) 사용", flat_rate)
+
+    # ── 기준가입금액 / 납입주기 결정 ──
+    actual_sa = float(mp.sum_assured[0])
+
+    # PAYCYC_DVCD → pay_freq (연간 납입횟수)
+    paycyc = int(mp.df["PAYCYC_DVCD"].iloc[0]) if "PAYCYC_DVCD" in mp.df.columns else 1
+    pay_freq = 12 // paycyc if paycyc > 0 else 0
+    logger.debug("[PRICING]   PAYCYC_DVCD=%d → pay_freq=%d", paycyc, pay_freq)
+
+    # 기준가입금액 (II_RSVAMT_BAS.CRIT_JOIN_AMT)
+    crit_join_amt = None
+    multiplier = None
+    if assumptions.reserve.crit_join_amt is not None and len(assumptions.reserve.crit_join_amt) > 0:
+        crit_val = float(assumptions.reserve.crit_join_amt[0])
+        if crit_val > 0:
+            crit_join_amt = crit_val
+            multiplier = actual_sa / crit_join_amt
+
+    # 모든 금액 계산에 사용할 SA: 기준가입금액 우선
+    calc_sa = crit_join_amt if crit_join_amt else actual_sa
+    logger.debug("[PRICING]   calc_sa=%.0f (crit=%s, actual=%.0f, multiplier=%s)",
+                 calc_sa, crit_join_amt, actual_sa,
+                 f"{multiplier:.0f}" if multiplier else "N/A")
+
+    # ── STEP 1: 위험률 구축 ──
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PRICING] STEP 1/4: 위험률 구축 (qx_exit, qx_benefit)")
+    logger.debug(_sep)
+    qx_exit, qx_benefit = build_qx_from_inception(mp, assumptions, reader, config)
+
+    # ── STEP 2: 기수표 구축 ──
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PRICING] STEP 2/4: 기수표 구축 (lx, Dx, Nx, Cx, Mx)")
+    logger.debug(_sep)
+    table = build_commutation_table(
+        qx_exit, qx_benefit, flat_rate,
+        int(mp.age_at_entry[0]), int(mp.bterm[0]), int(mp.pterm[0]),
+    )
+    has_maturity = check_has_maturity(mp, reader)
+
+    # ── STEP 3: 순보험료 P + 준비금 V (calc_sa 기준) ──
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PRICING] STEP 3/4: 순보험료 P + 준비금 V (calc_sa=%.0f 기준)", calc_sa)
+    logger.debug(_sep)
+    pricing_result = calc_net_premium(
+        table, has_maturity=has_maturity, sum_assured=calc_sa, pay_freq=pay_freq,
+    )
+
+    # 기준가입금액 메타 + 라운드 처리
+    if crit_join_amt:
+        pricing_result.crit_join_amt = crit_join_amt
+        pricing_result.multiplier = multiplier
+        pricing_result.net_premium_monthly_rounded = round(pricing_result.net_premium_monthly)
+        pricing_result.reserve_by_year_rounded = np.round(pricing_result.reserve_by_year).astype(np.int64)
+        logger.debug("[PRICING]   P(1회납)=%.4f → round=%d",
+                     pricing_result.net_premium_monthly, pricing_result.net_premium_monthly_rounded)
+        logger.debug("[PRICING]   V(1)=%.4f → round=%d",
+                     pricing_result.reserve_by_year[1] if table.n >= 1 else 0.0,
+                     pricing_result.reserve_by_year_rounded[1] if table.n >= 1 else 0)
+    else:
+        logger.debug("[PRICING]   P(연)=%.4f, P(1회납)=%.4f",
+                     pricing_result.net_premium_annual, pricing_result.net_premium_monthly)
+
+    # ── STEP 4: 영업보험료 G (calc_sa 기준) ──
+    logger.debug("")
+    logger.debug(_sep)
+    logger.debug("[PRICING] STEP 4/4: 영업보험료 G (calc_sa=%.0f 기준)", calc_sa)
+    logger.debug(_sep)
+    ee = assumptions.expected_expense
+    if ee is not None:
+        t_acq = get_acq_amort_period(mp, reader, has_maturity)
+        G_annual, G_per_pay = calc_gross_premium(
+            table, ee, has_maturity, calc_sa,
+            t_acq, pricing_result.Ax, pay_freq=pay_freq,
+        )
+        pricing_result.gross_premium_annual = G_annual
+        pricing_result.gross_premium_monthly = G_per_pay
+        pricing_result.acq_amort_period = t_acq
+        if pricing_result.net_premium_annual > 0:
+            pricing_result.loading_ratio = G_annual / pricing_result.net_premium_annual
+
+        if crit_join_amt:
+            pricing_result.gross_premium_monthly_rounded = round(G_per_pay)
+            logger.debug("[PRICING]   G(1회납)=%.4f → round=%d",
+                         G_per_pay, pricing_result.gross_premium_monthly_rounded)
+        else:
+            logger.debug("[PRICING]   G(연)=%.4f, G(1회납)=%.4f", G_annual, G_per_pay)
+    else:
+        logger.warning("[PRICING]   예정사업비율 없음 — G 산출 스킵")
+
+    # debug CSV
+    if config.debug:
+        _dump_debug_csv_pricing(config.output.output_dir, mp, pricing_result, ee)
+
+    logger.debug("")
+    logger.debug("=" * 60)
+    logger.info(f"Pricing 완료: {mp.n_points}건")
+    logger.debug("=" * 60)
+
+    # 빈 구조체로 ProjectionResult 반환 (valuation 필드는 미사용)
+    empty = np.zeros((mp.n_points, 0), dtype=np.float64)
+    empty_1d = np.zeros(mp.n_points, dtype=np.float64)
+    empty_1d_int = np.zeros(mp.n_points, dtype=np.int32)
+    timing = TimingResult(
+        t=empty, duration_months=empty, duration_years=empty,
+        elapsed_months=empty, age=empty, is_in_force=np.zeros((mp.n_points, 0), dtype=bool),
+        is_pay_period=np.zeros((mp.n_points, 0), dtype=bool), n_steps=0,
+        max_proj_months=0,
+        elapsed_month_0=empty_1d_int, elapsed_year_0=empty_1d_int,
+        proj_length=empty_1d_int, bterm_months=empty_1d_int, pterm_months=empty_1d_int,
+    )
+    decrement = DecrementResult(
+        qx_annual=empty, qx_monthly=empty, wx_annual=empty, wx_monthly=empty,
+        dx_monthly=empty, tpx=empty, d_death=empty, d_lapse=empty, d_survive=empty,
+    )
+    premium = PremiumCF(
+        gross_premium=empty, net_premium=empty, risk_premium=empty,
+        saving_premium=empty, loading=empty,
+    )
+    benefit = BenefitCF(
+        death_benefit=empty, maturity_benefit=empty, survival_benefit=empty,
+        surrender_benefit=empty, total_benefit=empty,
+    )
+    expense = ExpenseCF(acquisition=empty, maintenance=empty, collection=empty, total_expense=empty)
+    reserve = ReserveResult(v_end=empty, deductible=empty, amort_rate=empty, w=empty, surrender_value=empty)
+    discount = DiscountResult(discount_factor=empty, forward_rate_monthly=empty, spot_rate_annual=empty)
+
+    return ProjectionResult(
+        mp=mp, timing=timing, decrement=decrement, premium=premium,
+        benefit=benefit, expense=expense, reserve=reserve, discount=discount,
+        n_points=mp.n_points, n_steps=0,
+        pv_premium=empty_1d, pv_benefit=empty_1d, pv_expense=empty_1d, pv_net_cf=empty_1d,
+        pricing_result=pricing_result,
+    )
+
+
+def _run_valuation_pipeline(
+    mp: ModelPointSet,
+    assumptions: AssumptionSet,
+    config: CFConfig,
+    reader: Optional[DataReader] = None,
+) -> ProjectionResult:
+    """Valuation 모드 파이프라인 (기존 8단계)"""
+    _sep = "-" * 60
+
     # 1. 시간축 생성
     logger.debug("")
     logger.debug(_sep)
     logger.debug("[PROJ] STEP 1/8: 시간축 생성")
     logger.debug(_sep)
     timing = build_timing(mp, config.projection)
-
     if not config.is_monthly:
         logger.debug("[PROJ]   연별 변환 적용 (monthly -> yearly)")
         timing = to_yearly(timing)
@@ -187,8 +375,9 @@ def run_projection(
     # debug 모드: 중간테이블 CSV 덤프
     if config.debug:
         _dump_debug_csv(
-            config.output.output_dir,
+            config.output.output_dir, mp,
             timing, decrement, premium, benefit, expense, reserve, discount,
+            pricing_mode=False,
         )
 
     logger.debug("")
@@ -271,8 +460,81 @@ def result_to_cf_detail_df(result: ProjectionResult) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _build_discount_expected(
+    timing: TimingResult,
+    exp_int: 'ExpectedInterestRate',
+) -> DiscountResult:
+    """3단계 예정이율 기반 할인계수를 생성한다.
+
+    duration_years 기반으로 경과연수별 이율을 선택,
+    월금리로 변환 후 할인계수를 산출한다.
+    """
+    from cf_module.data.assumptions import ExpectedInterestRate
+    from cf_module.calc.discount import _annual_to_monthly_rate
+
+    n_points = timing.t.shape[0]
+    s = timing.n_steps
+
+    if s == 0:
+        empty = np.zeros((n_points, 0), dtype=np.float64)
+        return DiscountResult(
+            discount_factor=empty,
+            forward_rate_monthly=empty,
+            spot_rate_annual=empty,
+        )
+
+    # duration_years 기반 연금리 결정 (n_points, s)
+    annual_rates = np.zeros((n_points, s), dtype=np.float64)
+    for t_idx in range(s):
+        for i in range(n_points):
+            yr = int(timing.duration_years[i, t_idx])
+            annual_rates[i, t_idx] = exp_int.get_rate_at_year(yr)
+
+    # 월금리 변환
+    fwd_monthly = _annual_to_monthly_rate(annual_rates)
+
+    # 할인계수 산출
+    discount_factor = np.ones((n_points, s), dtype=np.float64)
+    if s > 1:
+        cum_factor = np.cumprod(1.0 / (1.0 + fwd_monthly[:, :-1]), axis=1)
+        discount_factor[:, 1:] = cum_factor
+
+    return DiscountResult(
+        discount_factor=discount_factor,
+        forward_rate_monthly=fwd_monthly,
+        spot_rate_annual=annual_rates,
+    )
+
+
+def _dump_mp_csv(debug_dir: str, mp: ModelPointSet) -> None:
+    """00_model_point.csv: MP 정보를 출력한다."""
+    mp_info = {
+        "mp_id": [mp.mp_ids[0]],
+        "product_cd": [mp.product_cd[0]],
+        "sex_cd": [mp.sex_cd[0]],
+        "age_at_entry": [mp.age_at_entry[0]],
+        "bterm": [mp.bterm[0]],
+        "pterm": [mp.pterm[0]],
+        "premium": [mp.premium[0]],
+        "sum_assured": [mp.sum_assured[0]],
+        "ctr_ym": [mp.ctr_ym[0]],
+        "cls_cd": [mp.cls_cd[0]] if len(mp.cls_cd) > 0 else [""],
+        "cov_cd": [mp.cov_cd[0]] if len(mp.cov_cd) > 0 else [""],
+        "clos_ym": [mp.clos_ym[0]] if len(mp.clos_ym) > 0 else [""],
+        "deductible": [mp.deductible[0]],
+    }
+    if mp.assm_div_vals is not None:
+        for k in range(mp.assm_div_vals.shape[1]):
+            mp_info[f"ASSM_DIV_VAL{k+1}"] = [mp.assm_div_vals[0, k]]
+    if mp.rsk_rt_div_vals is not None:
+        for k in range(mp.rsk_rt_div_vals.shape[1]):
+            mp_info[f"RSK_RT_DIV_VAL{k+1}"] = [mp.rsk_rt_div_vals[0, k]]
+    pd.DataFrame(mp_info).to_csv(os.path.join(debug_dir, "00_model_point.csv"), index=False)
+
+
 def _dump_debug_csv(
     output_dir: str,
+    mp: ModelPointSet,
     timing: TimingResult,
     decrement: DecrementResult,
     premium: PremiumCF,
@@ -280,16 +542,29 @@ def _dump_debug_csv(
     expense: ExpenseCF,
     reserve: ReserveResult,
     discount: DiscountResult,
+    pricing_mode: bool = False,
 ) -> None:
-    """debug 모드: 첫 번째 MP(index=0)의 중간테이블을 CSV로 출력한다."""
+    """debug 모드 (Valuation): 첫 번째 MP(index=0)의 중간테이블을 CSV로 출력한다."""
     debug_dir = os.path.join(output_dir, "debug")
     os.makedirs(debug_dir, exist_ok=True)
+
+    # 이전 실행의 pricing CSV 정리
+    for f in ["08_commutation.csv", "09_pricing_summary.csv", "10_gross_premium.csv"]:
+        p = os.path.join(debug_dir, f)
+        if os.path.exists(p):
+            os.remove(p)
+
+    _dump_mp_csv(debug_dir, mp)
+
+    # ── Valuation 모드 전용 (01~07, 02a) ──
 
     # is_in_force인 시점만 추출
     mask = timing.is_in_force[0]  # (n_steps,)
 
     # 공통 시점 컬럼
+    n_masked = int(np.sum(mask))
     common = {
+        "mp_id": np.full(n_masked, mp.mp_ids[0]),
         "t": timing.t[0][mask],
         "duration_months": timing.duration_months[0][mask],
         "age": timing.age[0][mask],
@@ -378,4 +653,295 @@ def _dump_debug_csv(
         df_risk = pd.DataFrame(risk_data)
         df_risk.to_csv(os.path.join(debug_dir, "02a_qx_by_risk.csv"), index=False)
 
-    logger.info(f"debug CSV 출력 완료: {debug_dir}")
+    logger.info(f"debug CSV 출력 완료 (valuation): {debug_dir}")
+
+
+def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, ee=None) -> None:
+    """Pricing 모드: MP정보 + 계산기수/준비금 테이블을 CSV로 출력한다."""
+    debug_dir = os.path.join(output_dir, "debug")
+    os.makedirs(debug_dir, exist_ok=True)
+
+    # 이전 실행의 valuation CSV 정리
+    for f in ["01_timing.csv", "02_decrement.csv", "02a_qx_by_risk.csv",
+              "03_premium.csv", "04_benefit.csv", "05_expense.csv",
+              "06_reserve.csv", "07_discount.csv"]:
+        p = os.path.join(debug_dir, f)
+        if os.path.exists(p):
+            os.remove(p)
+
+    # 00_model_point.csv
+    _dump_mp_csv(debug_dir, mp)
+
+    mp_id = mp.mp_ids[0]
+
+    ct = pricing_result.commutation
+    n = ct.n
+    m = ct.m
+
+    # Woolhouse 연금현가: ä^(m)_{x+t:k}
+    pf = pricing_result.pay_freq
+    from cf_module.calc.commutation import _woolhouse_coeff
+    w_coeff = _woolhouse_coeff(pf)
+
+    def _woolhouse_at(t_start, k):
+        if k <= 0 or ct.Dx[t_start] == 0.0:
+            return 0.0
+        end = min(t_start + k, n)
+        ax_ann = (ct.Nx[t_start] - ct.Nx[end]) / ct.Dx[t_start]
+        ax_adj = ax_ann - w_coeff * (1.0 - ct.Dx[end] / ct.Dx[t_start])
+        return ax_adj
+
+    # 08_commutation.csv: 계산기수 테이블 (t=0..n)
+    rows = []
+    for t in range(n + 1):
+        remain_m = max(m - t, 0)
+        remain_n = max(n - t, 0)
+        row = {
+            "mp_id": mp_id,
+            "t": t,
+            "age": ct.x + t,
+            "qx_exit": ct.qx_exit[t] if t < n else None,
+            "qx_benefit": ct.qx_benefit[t] if t < n else None,
+            "lx": ct.lx[t],
+            "dx": ct.dx[t] if t < n else None,
+            "Dx": ct.Dx[t],
+            "Nx": ct.Nx[t],
+            "Cx": ct.Cx[t] if t < n else None,
+            "Mx": ct.Mx[t],
+            "ax_due_m": (ct.Nx[t] - ct.Nx[min(t + remain_m, n)]) / ct.Dx[t] if ct.Dx[t] > 0 and remain_m > 0 else 0.0,
+            "ax12_m": _woolhouse_at(t, remain_m),
+            "ax12_n": _woolhouse_at(t, remain_n),
+            "Ax_t": ((ct.Mx[t] - ct.Mx[n] + ct.Dx[n]) / ct.Dx[t] if pricing_result.has_maturity else (ct.Mx[t] - ct.Mx[n]) / ct.Dx[t]) if ct.Dx[t] > 0 else 0.0,
+            "V": pricing_result.reserve_by_year[t],
+        }
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    df.to_csv(os.path.join(debug_dir, "08_commutation.csv"), index=False)
+
+    # 09_pricing_summary.csv: 순보험료 요약 (기준SA 기준)
+    pr = pricing_result
+    items = [
+        "mp_id",
+        "가입연령(x)", "보장기간(n)", "납입기간(m)", "예정이율(i)",
+        "pay_freq", "만기급부(has_maturity)",
+        "Ax", "ax_due", "ax_due_woolhouse",
+        "", "--- P, V (기준SA 기준) ---", "",
+        "calc_SA", "P_annual", "P_per_pay",
+        "P_per_pay_rounded", "V(0)", "V(n)",
+    ]
+    calc_sa = pr.crit_join_amt or mp.sum_assured[0]
+    values = [
+        mp_id,
+        ct.x, ct.n, ct.m, ct.i,
+        pr.pay_freq, pr.has_maturity,
+        pr.Ax, pr.ax_due, pr.ax_due_monthly,
+        "", "", "",
+        calc_sa, pr.net_premium_annual, pr.net_premium_monthly,
+        pr.net_premium_monthly_rounded, pr.reserve_by_year[0], pr.reserve_by_year[n],
+    ]
+    # 라운드 V(t)
+    if pr.reserve_by_year_rounded is not None:
+        for t_v in range(min(6, n + 1)):
+            items.append(f"V({t_v})_rounded")
+            values.append(int(pr.reserve_by_year_rounded[t_v]))
+    # G 정보
+    if pr.gross_premium_annual is not None:
+        items.extend(["", "--- G (기준SA 기준) ---", "",
+                      "G_annual", "G_per_pay", "G_per_pay_rounded", "loading_ratio(G/P)"])
+        values.extend(["", "", "",
+                       pr.gross_premium_annual, pr.gross_premium_monthly,
+                       pr.gross_premium_monthly_rounded, pr.loading_ratio])
+    # multiplier 정보
+    if pr.crit_join_amt is not None:
+        items.extend(["", "--- multiplier ---", "",
+                      "CRIT_JOIN_AMT", "actual_SA", "multiplier"])
+        values.extend(["", "", "",
+                       pr.crit_join_amt, float(mp.sum_assured[0]), pr.multiplier])
+    summary = {"항목": items, "값": values}
+    pd.DataFrame(summary).to_csv(os.path.join(debug_dir, "09_pricing_summary.csv"), index=False)
+
+    # 10_gross_premium.csv: 영업보험료 산출 과정
+    if pr.gross_premium_annual is not None and ee is not None:
+        from cf_module.calc.commutation import _woolhouse_annuity
+        t_acq = pr.acq_amort_period or m
+
+        alpha = ee.fryy_gprem_acqs_rt
+        beta_acqs = ee.inpay_gprem_acqs_rt
+        beta_mnt = ee.inpay_gprem_mnt_rt
+        gamma = ee.inpay_gprem_colm_rt
+        delta = ee.inpay_gprem_loss_svyexp_rt
+        alpha_sa = ee.fryy_join_amt_acqs_rt
+        K = ee.inpay_fxamt_mntexp
+        beta_afpay = ee.afpay_gprem_mnt_rt
+
+        ax12_m = _woolhouse_annuity(ct, m, pr.pay_freq)
+        ax12_t_acq = _woolhouse_annuity(ct, t_acq, pr.pay_freq)
+        ax12_n = _woolhouse_annuity(ct, n, pr.pay_freq)
+
+        SA = pr.Ax * 0  # placeholder — 실제 SA는 summary에서
+        # SA 역산: numerator = SA*(Ax+alpha_sa) + K*ax12_m, G = num/denom
+        # → SA = (G*denom - K*ax12_m) / (Ax+alpha_sa)  — 복잡하므로 직접 계산
+        numer = pr.gross_premium_annual * (
+            ax12_m * (1.0 - beta_acqs - beta_mnt - gamma - delta)
+            - alpha * ax12_t_acq
+            - beta_afpay * (ax12_n - ax12_m)
+        )
+        # numer == SA*(Ax+alpha_sa) + K*ax12_m 이므로 SA 역산 가능
+        denom_part1 = ax12_m * (1.0 - beta_acqs - beta_mnt - gamma - delta)
+        denom_part2 = alpha * ax12_t_acq
+        denom_part3 = beta_afpay * (ax12_n - ax12_m)
+        denominator = denom_part1 - denom_part2 - denom_part3
+
+        gp_items = [
+            "mp_id", "",
+            "--- 예정사업비율 (DB: IP_P_EXPCT_BIZEXP_RT) ---", "",
+            "α  FRYY_GPREM_VS_ACQSEXP_RT (초년도 신계약비/영보)",
+            "β_acqs  INPAY_GPREM_VS_ACQSEXP_RT (납입중 신계약비/영보)",
+            "β_mnt  INPAY_GPREM_VS_MNTEXP_RT1 (납입중 유지비/영보)",
+            "γ  INPAY_GPREM_VS_COLMEXP_RT1 (수금비/영보)",
+            "δ  INPAY_GPREM_VS_LOSS_SVYEXP_RT (손해조사비/영보)",
+            "α_sa  FRYY_JOIN_AMT_VS_ACQSEXP_RT (초년도 신계약비/가입금액)",
+            "K  INPAY_FXAMT_MNTEXP (고정금액 유지비)",
+            "β_afpay  AFPAY_GPREM_VS_MNTEXP_RT (납입후 유지비/영보)",
+            "", "--- Woolhouse 연금현가 ---", "",
+            "t_acq (신계약비 분산인식 기간)",
+            "ä^(12)_{x:m}  납입기간 연금현가",
+            "ä^(12)_{x:t_acq}  신계약비 분산기간 연금현가",
+            "ä^(12)_{x:n}  보장기간 연금현가",
+            "", "--- G 산출 공식 ---", "",
+            "numerator = SA×(Ax+α_sa) + K×ä^(12)_{x:m}",
+            "denom_part1 = ä^(12)_{x:m}×(1-β_acqs-β_mnt-γ-δ)",
+            "denom_part2 = α×ä^(12)_{x:t_acq}",
+            "denom_part3 = β_afpay×(ä^(12)_{x:n}-ä^(12)_{x:m})",
+            "denominator = part1 - part2 - part3",
+            "", "--- 결과 ---", "",
+            "G_annual (영업보험료/연)",
+            "G_monthly (영업보험료/월)",
+            "P_annual (순보험료/연)",
+            "loading_ratio (G/P)",
+        ]
+        gp_values = [
+            mp_id, "",
+            "", "",
+            alpha, beta_acqs, beta_mnt, gamma, delta, alpha_sa, K, beta_afpay,
+            "", "", "",
+            t_acq, ax12_m, ax12_t_acq, ax12_n,
+            "", "", "",
+            numer, denom_part1, denom_part2, denom_part3, denominator,
+            "", "", "",
+            pr.gross_premium_annual, pr.gross_premium_monthly,
+            pr.net_premium_annual, pr.loading_ratio,
+        ]
+        df_gp = pd.DataFrame({"항목": gp_items, "값": gp_values})
+        df_gp.to_csv(os.path.join(debug_dir, "10_gross_premium.csv"), index=False)
+
+    # ── 11_pricing_pv.csv: 기수표 전체 + V(t) (재계산 가능) ──
+    calc_sa = pr.crit_join_amt if pr.crit_join_amt else float(mp.sum_assured[0])
+
+    pv_rows = []
+    for t in range(n + 1):
+        if ct.Dx[t] == 0.0:
+            break
+
+        # 연 단위 연금현가 ä_{x+t:m'}
+        remain_pay = min(m, n) - t
+        if remain_pay > 0:
+            ax_ann_t = (ct.Nx[t] - ct.Nx[t + remain_pay]) / ct.Dx[t]
+        else:
+            ax_ann_t = 0.0
+
+        # benefit Ax(t)
+        if pr.has_maturity:
+            Ax_t = (ct.Mx[t] - ct.Mx[n] + ct.Dx[n]) / ct.Dx[t]
+        else:
+            Ax_t = (ct.Mx[t] - ct.Mx[n]) / ct.Dx[t]
+
+        ben_pv = Ax_t * calc_sa
+        prem_pv = pr.net_premium_annual * ax_ann_t
+        v_raw = pr.reserve_by_year[t]
+        v_round = int(pr.reserve_by_year_rounded[t]) if pr.reserve_by_year_rounded is not None else None
+
+        row = {
+            # 파라미터 (재계산용 상수)
+            "x": ct.x, "n": n, "m": m, "i": ct.i,
+            "pay_freq": pr.pay_freq, "w_coeff": w_coeff,
+            "has_maturity": pr.has_maturity, "SA": calc_sa,
+            # 기수표
+            "t": t, "age": ct.x + t,
+            "qx_exit": ct.qx_exit[t] if t < n else None,
+            "qx_benefit": ct.qx_benefit[t] if t < n else None,
+            "lx": ct.lx[t],
+            "Dx": ct.Dx[t], "Nx": ct.Nx[t],
+            "Cx": ct.Cx[t] if t < n else None,
+            "Mx": ct.Mx[t],
+            # 연금현가 (t 시점, 연 단위)
+            "remain_pay": remain_pay,
+            "ax_annual_t": ax_ann_t,
+            # PV & V(t)
+            "Ax_t": Ax_t,
+            "benefit_PV": ben_pv,
+            "P_annual": pr.net_premium_annual,
+            "premium_PV": prem_pv,
+            "V_raw": v_raw, "V_round": v_round,
+            # 1회 납입 순보험료 (Woolhouse 적용)
+            "P_per_pay": pr.net_premium_monthly,
+            "P_round": pr.net_premium_monthly_rounded,
+        }
+        pv_rows.append(row)
+
+    pd.DataFrame(pv_rows).to_csv(os.path.join(debug_dir, "11_pricing_pv.csv"), index=False)
+
+    # ── 12_expense_pv.csv: PV 수지상등 분해 ──
+    if ee is not None and pr.gross_premium_annual is not None:
+        from cf_module.calc.commutation import _woolhouse_annuity as _wa
+        ax_m_pv = _wa(ct, m, pr.pay_freq)
+        t_acq_pv = pr.acq_amort_period or m
+        ax_t_pv = _wa(ct, t_acq_pv, pr.pay_freq)
+        ax_n_pv = _wa(ct, n, pr.pay_freq)
+        G_pv = pr.gross_premium_annual
+
+        a_ = ee.fryy_gprem_acqs_rt
+        a_sa_ = ee.fryy_join_amt_acqs_rt
+        b_acq_ = ee.inpay_gprem_acqs_rt
+        b_mnt_ = ee.inpay_gprem_mnt_rt
+        g_rt_ = ee.inpay_gprem_colm_rt if ee.inpay_gprem_colm_rt != 0.0 else 0.02
+        d_rt_ = ee.inpay_gprem_loss_svyexp_rt
+        K_ = ee.inpay_fxamt_mntexp
+        b_af_ = ee.afpay_gprem_mnt_rt
+
+        pv_inc = G_pv * ax_m_pv
+        pv_ben = pr.Ax * calc_sa
+        pv_a_g = a_ * G_pv * ax_t_pv
+        pv_a_sa = a_sa_ * calc_sa
+        pv_b_acq = b_acq_ * G_pv * ax_m_pv
+        pv_b_mnt = b_mnt_ * G_pv * ax_m_pv
+        pv_colm = g_rt_ * G_pv * ax_m_pv
+        pv_loss = d_rt_ * G_pv * ax_m_pv
+        pv_fix = K_ * ax_m_pv
+        pv_af = b_af_ * G_pv * (ax_n_pv - ax_m_pv)
+        pv_exp = pv_ben + pv_a_g + pv_a_sa + pv_b_acq + pv_b_mnt + pv_colm + pv_loss + pv_fix + pv_af
+
+        epv_rows = [
+            ["[수입]", "", "", "", ""],
+            ["영업보험료", "-", G_pv, ax_m_pv, pv_inc],
+            ["", "", "", "", ""],
+            ["[지출]", "", "", "", ""],
+            ["급부(Ax*SA)", pr.Ax, calc_sa, "-", pv_ben],
+            [f"신계약비(영보,{t_acq_pv}y)", a_, G_pv, ax_t_pv, pv_a_g],
+            ["신계약비(SA)", a_sa_, calc_sa, "-", pv_a_sa],
+            ["납입중신계약비", b_acq_, G_pv, ax_m_pv, pv_b_acq],
+            ["유지비(영보)", b_mnt_, G_pv, ax_m_pv, pv_b_mnt],
+            ["수금비", g_rt_, G_pv, ax_m_pv, pv_colm],
+            ["손해조사비", d_rt_, G_pv, ax_m_pv, pv_loss],
+            ["고정유지비", K_, "-", ax_m_pv, pv_fix],
+            ["납입후유지비", b_af_, G_pv, ax_n_pv - ax_m_pv, pv_af],
+            ["", "", "", "", ""],
+            ["지출합계", "", "", "", pv_exp],
+            ["차이(수입-지출)", "", "", "", pv_inc - pv_exp],
+        ]
+
+        pd.DataFrame(epv_rows, columns=["항목", "비율", "금액", "연금현가", "PV"]).to_csv(
+            os.path.join(debug_dir, "12_expense_pv.csv"), index=False)
+
+    logger.info(f"pricing debug CSV 출력 완료: {debug_dir}")

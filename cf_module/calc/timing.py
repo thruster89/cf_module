@@ -65,12 +65,14 @@ class TimingResult:
 def build_timing(
     mp: ModelPointSet,
     config: ProjectionConfig,
+    from_inception: bool = False,
 ) -> TimingResult:
     """시간축을 생성한다.
 
     Args:
         mp: Model Point 데이터셋
         config: 프로젝션 설정
+        from_inception: True이면 계약 시점(duration=1)부터 전체 기간 프로젝션 (Pricing용)
 
     Returns:
         TimingResult (월별 기준)
@@ -78,23 +80,29 @@ def build_timing(
     n = mp.n_points
     clos_ym = int(config.base_date)  # 결산년월 (yyyymm)
     logger.debug("[TIMING] -- 시간축 생성 시작 --")
-    logger.debug("[TIMING] n_points=%d, base_date=%s, time_step=%s", n, config.base_date, config.time_step)
+    logger.debug("[TIMING] n_points=%d, base_date=%s, time_step=%s, from_inception=%s",
+                 n, config.base_date, config.time_step, from_inception)
 
-    # -- 기초 경과개월 계산 (벡터화) --
+    if from_inception:
+        # Pricing: 계약 시점부터 (duration=1)
+        elapsed_month_0 = np.ones(n, dtype=np.int32)
+    else:
+        # Valuation: 결산 시점부터
+        ctr_ym = mp.ctr_ym.astype(np.int64)
+        clos_year = clos_ym // 100
+        clos_month = clos_ym % 100
+        ctr_year = ctr_ym // 100
+        ctr_month = ctr_ym % 100
+
+        # 경과개월 = (결산년-계약년)*12 + (결산월-계약월) + 1
+        elapsed_month_0 = (
+            (clos_year - ctr_year) * MONTHS_IN_YEAR
+            + (clos_month - ctr_month)
+            + 1
+        ).astype(np.int32)
+        elapsed_month_0 = np.maximum(elapsed_month_0, 1)
+
     ctr_ym = mp.ctr_ym.astype(np.int64)
-    clos_year = clos_ym // 100
-    clos_month = clos_ym % 100
-    ctr_year = ctr_ym // 100
-    ctr_month = ctr_ym % 100
-
-    # 경과개월 = (결산년-계약년)*12 + (결산월-계약월) + 1
-    elapsed_month_0 = (
-        (clos_year - ctr_year) * MONTHS_IN_YEAR
-        + (clos_month - ctr_month)
-        + 1
-    ).astype(np.int32)
-    elapsed_month_0 = np.maximum(elapsed_month_0, 1)
-
     for idx in range(min(n, 3)):
         logger.debug(
             "[TIMING] #%d  ctr_ym=%s  elapsed_month_0=%d",

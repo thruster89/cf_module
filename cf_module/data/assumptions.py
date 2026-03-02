@@ -53,6 +53,7 @@ class MortalityTable:
     rsk_grp_no: Optional[np.ndarray] = None
     rsvamt_defry_yn: Optional[np.ndarray] = None
     bnft_drpo_yn: Optional[np.ndarray] = None
+    bnft_rskrt_yn: Optional[np.ndarray] = None       # (n_risks,) 급부위험률 여부
     pyexsp_drpo_yn: Optional[np.ndarray] = None
 
 
@@ -123,9 +124,76 @@ class ReserveTable:
     Attributes:
         v_end: 연도별 기말 준비금 (n_points, max_years)
         max_years: 최대 연도수
+        crit_join_amt: 기준가입금액 (n_points,) — II_RSVAMT_BAS.CRIT_JOIN_AMT
     """
     v_end: np.ndarray  # (n_points, max_years)
     max_years: int = 120
+    crit_join_amt: Optional[np.ndarray] = None  # (n_points,)
+
+
+@dataclass
+class ExpectedInterestRate:
+    """예정이율 (IP_P_EXPCT_INRT)
+
+    3단계 예정이율 구조:
+    - rates[0] = EXPCT_INRT1 (기본 이율)
+    - rates[1] = EXPCT_INRT2 (2단계 이율, 0이면 미사용)
+    - rates[2] = EXPCT_INRT3 (3단계 이율, 0이면 미사용)
+    - change_years[0] = EXPCT_INRT_CHNG_YYCNT1 (1→2 전환 경과년수)
+    - change_years[1] = EXPCT_INRT_CHNG_YYCNT2 (2→3 전환 경과년수)
+    """
+    rates: np.ndarray        # (3,) EXPCT_INRT1/2/3
+    change_years: np.ndarray  # (2,) EXPCT_INRT_CHNG_YYCNT1/2
+
+    def get_flat_rate(self) -> Optional[float]:
+        """단일 이율이면 float 반환, 3단계이면 None"""
+        if self.change_years[0] == 0 and self.change_years[1] == 0:
+            return float(self.rates[0])
+        return None
+
+    def get_rate_at_year(self, year: int) -> float:
+        """경과연수별 이율 반환"""
+        cy1, cy2 = int(self.change_years[0]), int(self.change_years[1])
+        if cy1 > 0 and year > cy1:
+            if cy2 > 0 and year > cy2:
+                return float(self.rates[2])
+            return float(self.rates[1])
+        return float(self.rates[0])
+
+
+@dataclass
+class ExpectedExpenseRate:
+    """예정사업비율 (IP_P_EXPCT_BIZEXP_RT)
+
+    초년도 신계약비:
+    - fryy_gprem_acqs_rt: 영업보험료 대비 신계약비율
+    - fryy_join_amt_acqs_rt: 가입금액 대비 신계약비율
+
+    납입중 유지비:
+    - inpay_gprem_mnt_rt: 영업보험료 대비 유지비율 (5개 구간)
+    - inpay_join_amt_mnt_rt: 가입금액 대비 유지비율
+    - inpay_fxamt_mntexp: 고정금액 유지비
+
+    납입후 유지비:
+    - afpay_gprem_mnt_rt: 영업보험료 대비 납입후 유지비율
+    - afpay_join_amt_mnt_rt: 가입금액 대비 납입후 유지비율
+
+    수금비:
+    - inpay_gprem_colm_rt: 영업보험료 대비 수금비율
+
+    손해조사비:
+    - inpay_gprem_loss_svyexp_rt: 영업보험료 대비 손해조사비율
+    """
+    fryy_gprem_acqs_rt: float = 0.0
+    fryy_join_amt_acqs_rt: float = 0.0
+    inpay_gprem_mnt_rt: float = 0.0      # RT1 (기본 구간)
+    inpay_join_amt_mnt_rt: float = 0.0
+    inpay_fxamt_mntexp: float = 0.0
+    afpay_gprem_mnt_rt: float = 0.0
+    afpay_join_amt_mnt_rt: float = 0.0
+    inpay_gprem_acqs_rt: float = 0.0    # 납입중 영보 대비 신계약비율
+    inpay_gprem_colm_rt: float = 0.0
+    inpay_gprem_loss_svyexp_rt: float = 0.0
 
 
 @dataclass
@@ -142,6 +210,9 @@ class AssumptionSet:
     # BEPRD 원시 데이터 (키 매칭용)
     beprd_raw_data: Optional[np.ndarray] = None
     beprd_raw_keys: Optional[np.ndarray] = None
+    # Pricing 모드 전용
+    expected_interest: Optional[ExpectedInterestRate] = None
+    expected_expense: Optional[ExpectedExpenseRate] = None
 
 
 class AssumptionLoader:
@@ -171,16 +242,26 @@ class AssumptionLoader:
         logger.debug("[ASSM] params=%s, run_mode=%s", params, self.config.run_mode)
 
         # IR_* (예정기초 위험률) → 항상 로딩
-        mortality = self._load_mortality(params)
+        # Pricing 모드: CTR_YM 기준 REVI_YM 필터
+        if self.config.is_pricing and mp is not None:
+            pricing_params = {**params, "ctr_ym": str(mp.ctr_ym[0])}
+            mortality = self._load_mortality(pricing_params, pricing=True)
+        else:
+            mortality = self._load_mortality(params)
 
         if self.config.is_pricing:
-            # Pricing 모드: IA_*/IE_* 가정 미적용 — 빈 구조체 반환
+            # Pricing 모드: IA_*/IE_* 경험가정 미적용 — 빈 구조체 반환
             lapse = LapseTable()
             expense = ExpenseTable()
             interest = InterestRate()
             skew = SkewTable()
             beprd_rates, beprd_raw_data, beprd_raw_keys = {}, None, None
-            logger.info("Pricing 모드: IA_*/IE_* 가정 미적용")
+            logger.info("Pricing 모드: IA_*/IE_* 경험가정 미적용")
+            # 예정기초율 로딩 (IP_P_EXPCT_*)
+            expected_interest = self._load_expected_interest(params)
+            expected_expense = self._load_expected_expense(params, mp)
+            logger.info("Pricing 모드: 예정이율=%s, 예정사업비=%s",
+                        expected_interest, "로딩완료" if expected_expense else "없음")
         else:
             lapse = self._load_lapse(params)
             expense = self._load_expense(params)
@@ -192,7 +273,8 @@ class AssumptionLoader:
         reserve = self._load_reserve(params, mp_ids)
 
         logger.info("가정 데이터 로딩 완료")
-        return AssumptionSet(
+
+        result = AssumptionSet(
             mortality=mortality,
             lapse=lapse,
             expense=expense,
@@ -204,20 +286,31 @@ class AssumptionLoader:
             beprd_raw_keys=beprd_raw_keys,
         )
 
-    def _load_mortality(self, params: Optional[dict]) -> MortalityTable:
+        if self.config.is_pricing:
+            result.expected_interest = expected_interest
+            result.expected_expense = expected_expense
+
+        return result
+
+    def _load_mortality(self, params: Optional[dict], pricing: bool = False) -> MortalityTable:
         """위험률 데이터를 로딩한다.
 
         IP_R_RSKRT_C (상품별 위험률 코드) → IR_RSKRT_CHR (위험률 특성)
         → IR_RSKRT_VAL (위험률 값)
 
         named params로 IR_RSKRT_CHR, IR_RSKRT_VAL 모두 동일한 dict 사용 가능.
+
+        Args:
+            params: 쿼리 파라미터
+            pricing: True면 IR_RSKRT_CHR_PRICING (CTR_YM 기준 REVI_YM) 사용
         """
         logger.info("위험률 로딩")
         logger.debug("[IR] -- 위험률(mortality) 로딩 시작 --")
 
         # IR_RSKRT_CHR: named params (UNION ALL에서 :infrc_seq 등 재사용)
+        chr_query = "IR_RSKRT_CHR_PRICING" if pricing else "IR_RSKRT_CHR"
         try:
-            df_chr = self.reader.fetch_data("IR_RSKRT_CHR", params or {})
+            df_chr = self.reader.fetch_data(chr_query, params or {})
         except (KeyError, Exception):
             logger.warning("IR_RSKRT_CHR 쿼리 실패, 빈 위험률 테이블 반환")
             return MortalityTable(
@@ -258,7 +351,7 @@ class AssumptionLoader:
         dead_rt_dvcd = df_chr["DEAD_RT_DVCD"].to_numpy().astype(int) if "DEAD_RT_DVCD" in df_chr.columns else None
 
         # 중복제거 메타: IP_R_RSKRT_C, IP_R_COV_RSKRT_C, IP_R_BNFT_RSKRT_C
-        rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, pyexsp_drpo_yn = self._load_dedup_meta(
+        rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, bnft_rskrt_yn, pyexsp_drpo_yn = self._load_dedup_meta(
             params, rsk_rt_cd
         )
 
@@ -268,6 +361,7 @@ class AssumptionLoader:
         logger.debug("[IR] rsk_grp_no: %s", list(rsk_grp_no[:10]) if rsk_grp_no is not None else "None")
         logger.debug("[IR] rsvamt_defry_yn: %s", list(rsvamt_defry_yn[:10]) if rsvamt_defry_yn is not None else "None")
         logger.debug("[IR] bnft_drpo_yn: %s", list(bnft_drpo_yn[:10]) if bnft_drpo_yn is not None else "None")
+        logger.debug("[IR] bnft_rskrt_yn: %s", list(bnft_rskrt_yn[:10]) if bnft_rskrt_yn is not None else "None")
         logger.debug("[IR] pyexsp_drpo_yn: %s", list(pyexsp_drpo_yn[:10]) if pyexsp_drpo_yn is not None else "None")
         logger.debug("[IR] rates dict: %d개 키", len(rates))
         logger.debug("[IR] -- 위험률 로딩 완료 --")
@@ -286,6 +380,7 @@ class AssumptionLoader:
             rsk_grp_no=rsk_grp_no,
             rsvamt_defry_yn=rsvamt_defry_yn,
             bnft_drpo_yn=bnft_drpo_yn,
+            bnft_rskrt_yn=bnft_rskrt_yn,
             pyexsp_drpo_yn=pyexsp_drpo_yn,
         )
 
@@ -296,19 +391,20 @@ class AssumptionLoader:
 
         IP_R_RSKRT_C → RSK_GRP_NO
         IP_R_COV_RSKRT_C → RSVAMT_DEFRY_DRPO_RSKRT_YN, PYEXSP_DRPO_RSKRT_YN
-        IP_R_BNFT_RSKRT_C → BNFT_DRPO_RSKRT_YN
+        IP_R_BNFT_RSKRT_C → BNFT_DRPO_RSKRT_YN, BNFT_RSKRT_YN
 
         Returns:
-            (rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, pyexsp_drpo_yn) — 각 (n_risks,)
+            (rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, bnft_rskrt_yn, pyexsp_drpo_yn) — 각 (n_risks,)
         """
         n = len(rsk_rt_cd)
         rsk_grp_no = np.zeros(n, dtype=int)
         rsvamt_defry_yn = np.zeros(n, dtype=int)
         bnft_drpo_yn = np.zeros(n, dtype=int)
+        bnft_rskrt_yn = np.zeros(n, dtype=int)
         pyexsp_drpo_yn = np.zeros(n, dtype=int)
 
         if params is None:
-            return rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, pyexsp_drpo_yn
+            return rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, bnft_rskrt_yn, pyexsp_drpo_yn
 
         # IP_R_RSKRT_C → RSK_GRP_NO
         try:
@@ -343,20 +439,26 @@ class AssumptionLoader:
         except Exception:
             logger.debug("[IR] IP_R_COV_RSKRT_C 로딩 실패, RSVAMT_DEFRY_YN/PYEXSP_DRPO_YN=0 기본값")
 
-        # IP_R_BNFT_RSKRT_C → BNFT_DRPO_RSKRT_YN
+        # IP_R_BNFT_RSKRT_C → BNFT_DRPO_RSKRT_YN, BNFT_RSKRT_YN
         try:
             df_bnft = self.reader.fetch_data("IP_R_BNFT_RSKRT_C", params)
-            if not df_bnft.empty and "BNFT_DRPO_RSKRT_YN" in df_bnft.columns:
+            if not df_bnft.empty:
                 # 급부별 여러 행 가능 → RSK_RT_CD별 max 취함
-                bnft_map = df_bnft.groupby(
-                    df_bnft["RSK_RT_CD"].astype(str)
-                )["BNFT_DRPO_RSKRT_YN"].max().astype(int).to_dict()
-                bnft_drpo_yn = np.array([bnft_map.get(str(cd), 0) for cd in rsk_rt_cd])
-            logger.debug("[IR] IP_R_BNFT_RSKRT_C: %d행 → BNFT_DRPO_YN 매핑", len(df_bnft))
+                if "BNFT_DRPO_RSKRT_YN" in df_bnft.columns:
+                    drpo_map = df_bnft.groupby(
+                        df_bnft["RSK_RT_CD"].astype(str)
+                    )["BNFT_DRPO_RSKRT_YN"].max().astype(int).to_dict()
+                    bnft_drpo_yn = np.array([drpo_map.get(str(cd), 0) for cd in rsk_rt_cd])
+                if "BNFT_RSKRT_YN" in df_bnft.columns:
+                    rskrt_map = df_bnft.groupby(
+                        df_bnft["RSK_RT_CD"].astype(str)
+                    )["BNFT_RSKRT_YN"].max().astype(int).to_dict()
+                    bnft_rskrt_yn = np.array([rskrt_map.get(str(cd), 0) for cd in rsk_rt_cd])
+            logger.debug("[IR] IP_R_BNFT_RSKRT_C: %d행 → BNFT_DRPO_YN, BNFT_RSKRT_YN 매핑", len(df_bnft))
         except Exception:
-            logger.debug("[IR] IP_R_BNFT_RSKRT_C 로딩 실패, BNFT_DRPO_YN=0 기본값")
+            logger.debug("[IR] IP_R_BNFT_RSKRT_C 로딩 실패, BNFT_DRPO_YN/BNFT_RSKRT_YN=0 기본값")
 
-        return rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, pyexsp_drpo_yn
+        return rsk_grp_no, rsvamt_defry_yn, bnft_drpo_yn, bnft_rskrt_yn, pyexsp_drpo_yn
 
     def _build_mortality_rates(
         self, df_chr: pd.DataFrame, df_val: pd.DataFrame
@@ -545,21 +647,37 @@ class AssumptionLoader:
                 id_col = candidate
                 break
 
+        # CRIT_JOIN_AMT 추출
+        crit_col = None
+        for candidate in ["CRIT_JOIN_AMT", "crit_join_amt"]:
+            if candidate in df.columns:
+                crit_col = candidate
+                break
+        crit_join_amt = None
+        if crit_col is not None:
+            crit_join_amt = pd.to_numeric(df[crit_col], errors="coerce").fillna(0.0).to_numpy()
+
         if mp_ids is not None and id_col is not None:
             df_ids = df[id_col].to_numpy()
             # mp_ids 순서에 맞게 재정렬
             id_to_idx = {mid: i for i, mid in enumerate(df_ids)}
             reordered = np.zeros((len(mp_ids), max_years), dtype=np.float64)
+            reordered_crit = np.zeros(len(mp_ids), dtype=np.float64) if crit_join_amt is not None else None
             for i, mid in enumerate(mp_ids):
                 if mid in id_to_idx:
                     reordered[i] = v_end[id_to_idx[mid]]
+                    if reordered_crit is not None:
+                        reordered_crit[i] = crit_join_amt[id_to_idx[mid]]
             v_end = reordered
+            crit_join_amt = reordered_crit
 
         logger.debug("[II] v_end shape=%s, 첫행 sum=%.0f",
                      v_end.shape, float(np.sum(v_end[0])) if v_end.shape[0] > 0 else 0)
+        if crit_join_amt is not None:
+            logger.debug("[II] crit_join_amt: %s", crit_join_amt[:min(5, len(crit_join_amt))].tolist())
         logger.debug("[II] -- 준비금 로딩 완료 --")
 
-        return ReserveTable(v_end=v_end, max_years=max_years)
+        return ReserveTable(v_end=v_end, max_years=max_years, crit_join_amt=crit_join_amt)
 
     def _load_beprd_defry_rt(self, params: Optional[dict]):
         """경과년도별 지급률을 로딩한다.
@@ -599,3 +717,144 @@ class AssumptionLoader:
         logger.debug("[ASSM-BEPRD] -- 경과년도별 지급률 로딩 완료 --")
 
         return rates, raw_data_np, raw_keys_np
+
+    def _load_expected_interest(self, params: Optional[dict]) -> Optional[ExpectedInterestRate]:
+        """예정이율(IP_P_EXPCT_INRT)을 로딩한다.
+
+        단건(i=0) 기준 첫 행에서 rates/change_years 추출.
+
+        Returns:
+            ExpectedInterestRate 또는 None (쿼리 실패 시)
+        """
+        logger.debug("[ASSM-EXPCT] -- 예정이율 로딩 시작 --")
+        try:
+            df = self.reader.fetch_data("IP_P_EXPCT_INRT", params or {})
+        except (KeyError, Exception):
+            logger.warning("IP_P_EXPCT_INRT 쿼리 실패, 예정이율 None 반환")
+            return None
+
+        if df.empty:
+            logger.warning("IP_P_EXPCT_INRT 결과 없음")
+            return None
+
+        row = df.iloc[0]
+        rates = np.array([
+            float(row.get("EXPCT_INRT1", 0.0)),
+            float(row.get("EXPCT_INRT2", 0.0)),
+            float(row.get("EXPCT_INRT3", 0.0)),
+        ], dtype=np.float64)
+        change_years = np.array([
+            int(row.get("EXPCT_INRT_CHNG_YYCNT1", 0)),
+            int(row.get("EXPCT_INRT_CHNG_YYCNT2", 0)),
+        ], dtype=np.int32)
+
+        result = ExpectedInterestRate(rates=rates, change_years=change_years)
+        logger.debug("[ASSM-EXPCT] 예정이율: rates=%s, change_years=%s, flat=%s",
+                     rates, change_years, result.get_flat_rate())
+        logger.debug("[ASSM-EXPCT] -- 예정이율 로딩 완료 --")
+        return result
+
+    def _load_expected_expense(
+        self, params: Optional[dict], mp: Optional[Any] = None
+    ) -> Optional[ExpectedExpenseRate]:
+        """예정사업비율(IP_P_EXPCT_BIZEXP_RT)을 로딩한다.
+
+        1. IP_P_EXPCT_BIZEXP_CMPT_CRIT에서 DIV_YN 플래그 조회
+        2. IP_P_EXPCT_BIZEXP_RT 로딩 후 DIV_YN=1인 키만 mp.df의 값으로 필터
+        3. 첫 행에서 ExpectedExpenseRate 생성
+
+        Returns:
+            ExpectedExpenseRate 또는 None
+        """
+        logger.debug("[ASSM-EXPCT] -- 예정사업비율 로딩 시작 --")
+
+        # 1. CMPT_CRIT 조회
+        try:
+            df_crit = self.reader.fetch_data("IP_P_EXPCT_BIZEXP_CMPT_CRIT", params or {})
+        except (KeyError, Exception):
+            logger.warning("IP_P_EXPCT_BIZEXP_CMPT_CRIT 쿼리 실패")
+            return None
+
+        if df_crit.empty:
+            logger.warning("IP_P_EXPCT_BIZEXP_CMPT_CRIT 결과 없음")
+            return None
+
+        crit = df_crit.iloc[0]
+        paypr_div_yn = int(crit.get("PAYPR_DIV_YN", 0))
+        renw_st_div_yn = int(crit.get("RENW_ST_DIV_YN", 0))
+        etc_key_yn = int(crit.get("ETC_EXPCT_BIZEXP_KEY_YN", 0))
+        instrm_div_yn = int(crit.get("INSTRM_DIV_YN", 0))
+
+        logger.debug("[ASSM-EXPCT] CMPT_CRIT: PAYPR_DIV=%d, RENW_ST_DIV=%d, "
+                     "ETC_KEY=%d, INSTRM_DIV=%d",
+                     paypr_div_yn, renw_st_div_yn, etc_key_yn, instrm_div_yn)
+
+        # 2. BIZEXP_RT 로딩
+        try:
+            df_rt = self.reader.fetch_data("IP_P_EXPCT_BIZEXP_RT", params or {})
+        except (KeyError, Exception):
+            logger.warning("IP_P_EXPCT_BIZEXP_RT 쿼리 실패")
+            return None
+
+        if df_rt.empty:
+            logger.warning("IP_P_EXPCT_BIZEXP_RT 결과 없음")
+            return None
+
+        logger.debug("[ASSM-EXPCT] IP_P_EXPCT_BIZEXP_RT: %d행 로딩", len(df_rt))
+
+        # DIV_YN=1인 키만 mp.df 값으로 필터
+        mask = pd.Series([True] * len(df_rt), index=df_rt.index)
+
+        if mp is not None and mp.df is not None and len(mp.df) > 0:
+            mp_row = mp.df.iloc[0]
+
+            if paypr_div_yn == 1 and "PAYPR_DVCD" in df_rt.columns and "PAYPR_DVCD" in mp.df.columns:
+                mp_val = str(mp_row["PAYPR_DVCD"])
+                mask = mask & (df_rt["PAYPR_DVCD"].astype(str) == mp_val)
+                logger.debug("[ASSM-EXPCT] PAYPR_DVCD 필터: %s", mp_val)
+
+            if renw_st_div_yn == 1 and "RENW_STCD" in df_rt.columns and "RENW_STCD" in mp.df.columns:
+                mp_val = str(mp_row["RENW_STCD"])
+                mask = mask & (df_rt["RENW_STCD"].astype(str) == mp_val)
+                logger.debug("[ASSM-EXPCT] RENW_STCD 필터: %s", mp_val)
+
+            if etc_key_yn == 1 and "ETC_EXPCT_BIZEXP_KEY_VAL" in df_rt.columns and "ETC_EXPCT_BIZEXP_KEY_VAL" in mp.df.columns:
+                mp_val = str(mp_row["ETC_EXPCT_BIZEXP_KEY_VAL"])
+                mask = mask & (df_rt["ETC_EXPCT_BIZEXP_KEY_VAL"].astype(str) == mp_val)
+                logger.debug("[ASSM-EXPCT] ETC_EXPCT_BIZEXP_KEY_VAL 필터: %s", mp_val)
+
+            if instrm_div_yn == 1 and "INSTRM_DVCD" in df_rt.columns and "INSTRM_DVCD" in mp.df.columns:
+                mp_val = str(mp_row["INSTRM_DVCD"])
+                mask = mask & (df_rt["INSTRM_DVCD"].astype(str) == mp_val)
+                logger.debug("[ASSM-EXPCT] INSTRM_DVCD 필터: %s", mp_val)
+
+        df_filtered = df_rt[mask]
+        if df_filtered.empty:
+            logger.warning("IP_P_EXPCT_BIZEXP_RT 필터 후 결과 없음")
+            return None
+
+        logger.debug("[ASSM-EXPCT] 필터 후 %d행, 첫 행 사용", len(df_filtered))
+        row = df_filtered.iloc[0]
+
+        result = ExpectedExpenseRate(
+            fryy_gprem_acqs_rt=float(row.get("FRYY_GPREM_VS_ACQSEXP_RT", 0.0)),
+            fryy_join_amt_acqs_rt=float(row.get("FRYY_JOIN_AMT_VS_ACQSEXP_RT", 0.0)),
+            inpay_gprem_mnt_rt=float(row.get("INPAY_GPREM_VS_MNTEXP_RT1", 0.0)),
+            inpay_gprem_acqs_rt=float(row.get("INPAY_GPREM_VS_ACQSEXP_RT", 0.0)),
+            inpay_join_amt_mnt_rt=float(row.get("INPAY_JOIN_AMT_VS_MNTEXP_RT", 0.0)),
+            inpay_fxamt_mntexp=float(row.get("INPAY_FXAMT_MNTEXP", 0.0)),
+            afpay_gprem_mnt_rt=float(row.get("AFPAY_GPREM_VS_MNTEXP_RT", 0.0)),
+            afpay_join_amt_mnt_rt=float(row.get("AFPAY_JOIN_AMT_VS_MNTEXP_RT", 0.0)),
+            inpay_gprem_colm_rt=float(row.get("INPAY_GPREM_VS_COLMEXP_RT1", 0.0)),
+            inpay_gprem_loss_svyexp_rt=float(row.get("INPAY_GPREM_VS_LOSS_SVYEXP_RT", 0.0)),
+        )
+
+        logger.debug("[ASSM-EXPCT] 예정사업비: 신계약비(영보)=%.4f, 신계약비(가입금액)=%.4f, "
+                     "유지비(영보)=%.4f, 유지비(고정)=%.0f, "
+                     "납입후유지비(영보)=%.4f, 수금비=%.4f, 손해조사비=%.4f",
+                     result.fryy_gprem_acqs_rt, result.fryy_join_amt_acqs_rt,
+                     result.inpay_gprem_mnt_rt, result.inpay_fxamt_mntexp,
+                     result.afpay_gprem_mnt_rt, result.inpay_gprem_colm_rt,
+                     result.inpay_gprem_loss_svyexp_rt)
+        logger.debug("[ASSM-EXPCT] -- 예정사업비율 로딩 완료 --")
+        return result
