@@ -355,15 +355,26 @@ class AssumptionLoader:
             params, rsk_rt_cd
         )
 
-        logger.debug("[IR] rsk_rt_cd(%d): %s", len(rsk_rt_cd), list(rsk_rt_cd[:10]))
-        logger.debug("[IR] chr_cd: %s, mm_trf: %s", list(chr_cd[:10]), list(mm_trf[:10]))
-        logger.debug("[IR] dead_rt_dvcd: %s", list(dead_rt_dvcd[:10]) if dead_rt_dvcd is not None else "None")
-        logger.debug("[IR] rsk_grp_no: %s", list(rsk_grp_no[:10]) if rsk_grp_no is not None else "None")
-        logger.debug("[IR] rsvamt_defry_yn: %s", list(rsvamt_defry_yn[:10]) if rsvamt_defry_yn is not None else "None")
-        logger.debug("[IR] bnft_drpo_yn: %s", list(bnft_drpo_yn[:10]) if bnft_drpo_yn is not None else "None")
-        logger.debug("[IR] bnft_rskrt_yn: %s", list(bnft_rskrt_yn[:10]) if bnft_rskrt_yn is not None else "None")
-        logger.debug("[IR] pyexsp_drpo_yn: %s", list(pyexsp_drpo_yn[:10]) if pyexsp_drpo_yn is not None else "None")
-        logger.debug("[IR] rates dict: %d개 키", len(rates))
+        logger.debug("[IR] rates dict: %d keys", len(rates))
+        # 위험률코드별 속성 요약 테이블
+        logger.debug("[IR]")
+        logger.debug("[IR] --- risk code summary (%d codes) ---", len(rsk_rt_cd))
+        logger.debug("[IR]   %-8s  %-6s  %-5s  %-5s  %-7s  %-5s  %-7s  %-9s  %-9s",
+                     "RSK_CD", "mm_trf", "DEAD", "GRP", "RSVAMT", "BNFT", "PYEXSP", "CTR_exit", "PAY_exit")
+        for j in range(len(rsk_rt_cd)):
+            cd = rsk_rt_cd[j]
+            trf = int(mm_trf[j]) if mm_trf is not None and j < len(mm_trf) else 0
+            dead = int(dead_rt_dvcd[j]) if dead_rt_dvcd is not None and j < len(dead_rt_dvcd) else -1
+            grp = int(rsk_grp_no[j]) if rsk_grp_no is not None and j < len(rsk_grp_no) else 0
+            rsv = int(rsvamt_defry_yn[j]) if rsvamt_defry_yn is not None and j < len(rsvamt_defry_yn) else 0
+            bnft = int(bnft_drpo_yn[j]) if bnft_drpo_yn is not None and j < len(bnft_drpo_yn) else 0
+            pye = int(pyexsp_drpo_yn[j]) if pyexsp_drpo_yn is not None and j < len(pyexsp_drpo_yn) else 0
+            ctr_exit = "Y" if (rsv == 1 or bnft == 1) else "-"
+            pay_exit = "Y" if (rsv == 1 or bnft == 1 or pye == 1) else "-"
+            dead_label = "death" if dead == 0 else "non-d" if dead == 1 else "?"
+            trf_label = "1-(1-q)^1/12" if trf == 1 else "q/12" if trf == 2 else "raw"
+            logger.debug("[IR]   %-8s  %-12s  %-5s  %-5d  %-7d  %-5d  %-7d  %-9s  %-9s",
+                         cd, trf_label, dead_label, grp, rsv, bnft, pye, ctr_exit, pay_exit)
         logger.debug("[IR] -- 위험률 로딩 완료 --")
 
         return MortalityTable(

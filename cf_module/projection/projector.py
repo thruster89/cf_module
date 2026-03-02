@@ -633,24 +633,48 @@ def _dump_debug_csv(
         df = pd.DataFrame(columns)
         df.to_csv(os.path.join(debug_dir, filename), index=False)
 
-    # 위험률코드별 qx_annual 중간결과
+    # 위험률코드별 상세 (long format)
     if decrement.qx_raw_by_risk is not None and decrement.rsk_rt_cd is not None:
-        n_steps_masked = int(np.sum(mask))
         rsk_codes = decrement.rsk_rt_cd
+        mm_trf = decrement.mm_trf_way_cd
         qx_raw = decrement.qx_raw_by_risk[mask]          # 원수위험률
         qx_be_ann = decrement.qx_be_annual_by_risk[mask]  # BE 연간
-        qx_be_mon = decrement.qx_be_by_risk[mask]         # BE 월간
+        qx_be_mon = decrement.qx_be_by_risk[mask]         # BE 월간 (중복제거 후)
 
-        risk_data = {**common}
+        t_arr = common["t"]
+        dur_arr = common["duration_months"]
+        age_arr = common["age"]
+        rows = []
         for j, cd in enumerate(rsk_codes):
-            risk_data[f"raw_{cd}"] = qx_raw[:, j]
-            risk_data[f"be_annual_{cd}"] = qx_be_ann[:, j]
-            risk_data[f"be_monthly_{cd}"] = qx_be_mon[:, j]
+            raw_j = qx_raw[:, j]
+            ann_j = qx_be_ann[:, j]
+            dedup_j = qx_be_mon[:, j]
+            trf = int(mm_trf[j]) if mm_trf is not None else 0
+            # beprd = be_annual / raw (0 안전처리)
+            beprd_j = np.where(raw_j != 0, ann_j / raw_j, 0.0)
+            # 중복제거 전 월변환 (be_annual 기준 재계산)
+            if trf == 1:
+                pre_monthly_j = 1.0 - (1.0 - ann_j) ** (1.0 / 12.0)
+            elif trf == 2:
+                pre_monthly_j = ann_j / 12.0
+            else:
+                pre_monthly_j = ann_j.copy()
+            for k in range(len(t_arr)):
+                rows.append({
+                    "mp_id": mp.mp_ids[0],
+                    "t": t_arr[k],
+                    "duration_months": dur_arr[k],
+                    "age": age_arr[k],
+                    "rsk_rt_cd": cd,
+                    "mm_trf": trf,
+                    "raw": raw_j[k],
+                    "beprd": beprd_j[k],
+                    "be_annual": ann_j[k],
+                    "be_monthly": pre_monthly_j[k],
+                    "dedup_monthly": dedup_j[k],
+                })
 
-        risk_data["qx_annual_total"] = decrement.qx_annual[0][mask]
-        risk_data["qx_monthly_total"] = decrement.qx_monthly[0][mask]
-
-        df_risk = pd.DataFrame(risk_data)
+        df_risk = pd.DataFrame(rows)
         df_risk.to_csv(os.path.join(debug_dir, "02a_qx_by_risk.csv"), index=False)
 
     logger.info(f"debug CSV 출력 완료 (valuation): {debug_dir}")

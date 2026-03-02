@@ -207,27 +207,35 @@ def build_decrement(
     dx_monthly = qx_monthly + wx_monthly
     dx_monthly = np.clip(dx_monthly, 0.0, 1.0)
 
-    # -- 생존확률: tpx[t] = prod(1 - dx[0:t]) --
+    # -- 생존확률: tpx[t] = TRME[t] (기말 유지자수) --
+    # t=0은 평가시점(lastday)이므로 탈퇴 없음: tpx[0]=1.0
+    # tpx[t+1] = tpx[t] * (1 - dx[t+1])  (t+1 시점의 dx 적용)
     survive_monthly = 1.0 - dx_monthly
     tpx = np.ones((n, s), dtype=np.float64)
     if s > 1:
-        tpx[:, 1:] = np.cumprod(survive_monthly[:, :-1], axis=1)
+        tpx[:, 1:] = np.cumprod(survive_monthly[:, 1:], axis=1)
 
-    # -- 탈퇴자 비율 (가산 모델) --
-    d_death = tpx * qx_monthly
-    d_lapse = tpx * wx_monthly
-    d_survive = tpx * survive_monthly
+    # -- 기시유지자수 (TRMO): tpx_bot[t] = tpx[t-1] --
+    # 탈퇴자 = 기시유지자 × 탈퇴율 (BOT survivors × rate)
+    # DB: TRMPSN[t] = TRMO[t] * TRMNAT_RT[t]
+    tpx_bot = np.ones((n, s), dtype=np.float64)
+    if s > 1:
+        tpx_bot[:, 1:] = tpx[:, :-1]
+
+    d_death = tpx_bot * qx_monthly
+    d_lapse = tpx_bot * wx_monthly
+    d_survive = tpx_bot * survive_monthly
 
     # t=0~3 시점별 계산 흐름 요약
     show = min(s, 4)
     logger.debug("[DEC]")
     logger.debug("[DEC] --- t별 계산 흐름 (i=0, t=0~%d) ---", show - 1)
-    logger.debug("[DEC]   %-4s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s", "t", "qx_mon", "wx_mon", "dx_mon", "tpx(BOT)", "d_death", "d_lapse", "d_survive")
+    logger.debug("[DEC]   %-4s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s", "t", "qx_mon", "wx_mon", "dx_mon", "tpx_bot", "tpx(EOT)", "d_death", "d_lapse", "d_survive")
     for t in range(show):
         logger.debug(
-            "[DEC]   %-4d  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f",
+            "[DEC]   %-4d  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f",
             t, qx_monthly[0, t], wx_monthly[0, t], dx_monthly[0, t],
-            tpx[0, t], d_death[0, t], d_lapse[0, t], d_survive[0, t],
+            tpx_bot[0, t], tpx[0, t], d_death[0, t], d_lapse[0, t], d_survive[0, t],
         )
     if s > show:
         logger.debug("[DEC]   ... (이하 %d시점 생략)", s - show)
