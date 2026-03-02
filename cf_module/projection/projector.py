@@ -864,7 +864,9 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
             "t": t, "age": ct.x + t,
             "qx_exit": ct.qx_exit[t] if t < n else None,
             "qx_benefit": ct.qx_benefit[t] if t < n else None,
+            "px": (1.0 - ct.qx_exit[t]) if t < n else None,
             "lx": ct.lx[t],
+            "v^t": (1.0 / (1.0 + ct.i)) ** t,
             "Dx": ct.Dx[t], "Nx": ct.Nx[t],
             "Cx": ct.Cx[t] if t < n else None,
             "Mx": ct.Mx[t],
@@ -872,12 +874,13 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
             "remain_pay": remain_pay,
             "Nx-Nx+t": ax_ann_t,
             # PV & V(t)
-            "Ax_t": Ax_t,
+            "Mx-Mx+n": ct.Mx[t] - ct.Mx[n],
             "benefit_PV": ben_pv,
             "P_annual": pr.net_premium_annual,
             "premium_PV": prem_pv,
             "V_raw": v_raw, "V_round": v_round,
             # 1회 납입 순보험료 (Woolhouse 적용)
+            "ax_woolhouse": pr.ax_due_monthly if t == 0 else None,
             "P_per_pay": pr.net_premium_monthly,
             "P_round": pr.net_premium_monthly_rounded,
         }
@@ -903,9 +906,14 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
         K_ = ee.inpay_fxamt_mntexp
         b_af_ = ee.afpay_gprem_mnt_rt
 
+        # 확정연금 ä_{m|} = 1+v+...+v^{m-1}
+        v_disc = 1.0 / (1.0 + ct.i)
+        a_certain = sum(v_disc ** t for t in range(m)) if m > 0 else 1.0
+        alpha_rate_ = a_ / a_certain if a_certain > 1e-12 else 0.0
+
         pv_inc = G_pv * ax_m_pv
         pv_ben = pr.Ax * calc_sa
-        pv_a_g = a_ * G_pv * ax_t_pv
+        pv_a_g = alpha_rate_ * G_pv * ax_m_pv  # α/ä_{m|} × G × ä^(12)
         pv_a_sa = a_sa_ * calc_sa
         pv_b_acq = b_acq_ * G_pv * ax_m_pv
         pv_b_mnt = b_mnt_ * G_pv * ax_m_pv
@@ -921,7 +929,7 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
             ["", "", "", "", ""],
             ["[지출]", "", "", "", ""],
             ["급부(Ax*SA)", pr.Ax, calc_sa, "-", pv_ben],
-            [f"신계약비(영보,{t_acq_pv}y)", a_, G_pv, ax_t_pv, pv_a_g],
+            [f"신계약비(α/ä_{{{m}|}})", f"{alpha_rate_:.6f}", G_pv, ax_m_pv, pv_a_g],
             ["신계약비(SA)", a_sa_, calc_sa, "-", pv_a_sa],
             ["납입중신계약비", b_acq_, G_pv, ax_m_pv, pv_b_acq],
             ["유지비(영보)", b_mnt_, G_pv, ax_m_pv, pv_b_mnt],
@@ -932,6 +940,8 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
             ["", "", "", "", ""],
             ["지출합계", "", "", "", pv_exp],
             ["차이(수입-지출)", "", "", "", pv_inc - pv_exp],
+            ["", "", "", "", ""],
+            [f"참고: α={a_:.4f}, ä_{{{m}|}}={a_certain:.6f}, α/ä={alpha_rate_:.6f}", "", "", "", ""],
         ]
 
         pd.DataFrame(epv_rows, columns=["항목", "비율", "금액", "연금현가", "PV"]).to_csv(

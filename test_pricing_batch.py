@@ -57,7 +57,9 @@ def fetch_expected():
                B.YYEND_RSVAMT1,
                B.YYEND_RSVAMT2,
                B.YYEND_RSVAMT3,
-               A.PROD_CD
+               A.PROD_CD,
+               A.CLS_CD,
+               A.COV_CD
         FROM II_INFRC A
         JOIN II_RSVAMT_BAS B
           ON A.INFRC_SEQ = B.INFRC_SEQ AND A.INFRC_IDNO = B.INFRC_IDNO
@@ -123,14 +125,16 @@ def main():
 
     for idx, row in enumerate(rows):
         (idno, ctr_ym, join_amt, db_gprem, bterm, pterm, age,
-         crit_amt, db_nprem, db_v1, db_v2, db_v3, prod_cd) = row
+         crit_amt, db_nprem, db_v1, db_v2, db_v3, prod_cd,
+         cls_cd, cov_cd) = row
 
         pr, actual_ctr_ym = run_single(idno, reader)
 
         if pr is None:
             results.append({
-                "idno": idno, "ctr_ym": ctr_ym, "status": "ERROR",
-                "error": str(actual_ctr_ym),
+                "idno": idno, "ctr_ym": ctr_ym,
+                "prod_cd": prod_cd, "cls_cd": cls_cd, "cov_cd": cov_cd,
+                "status": "ERROR", "error": str(actual_ctr_ym),
             })
             continue
 
@@ -162,6 +166,8 @@ def main():
             "idno": idno,
             "ctr_ym": ctr_ym,
             "prod_cd": prod_cd,
+            "cls_cd": cls_cd,
+            "cov_cd": cov_cd,
             "age": age,
             "bterm": bterm,
             "pterm": pterm,
@@ -203,7 +209,8 @@ def main():
     diff_df = df[df["status"] == "DIFF"]
     if len(diff_df) > 0:
         print(f"\n--- DIFF 건 상세 (최대 30건) ---")
-        show_cols = ["idno", "ctr_ym", "age", "bterm", "pterm",
+        show_cols = ["idno", "ctr_ym", "prod_cd", "cls_cd", "cov_cd",
+                     "age", "bterm", "pterm",
                      "db_nprem", "our_nprem", "nprem_ok",
                      "db_gprem", "our_gprem", "gprem_ok",
                      "v_ok", "v_diffs"]

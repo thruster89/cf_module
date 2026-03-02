@@ -234,9 +234,14 @@ if args.pricing and result.pricing_result is not None:
         K_val = ee_pv.inpay_fxamt_mntexp
         b_af = ee_pv.afpay_gprem_mnt_rt
 
+        # 확정연금 ä_{m|} = 1+v+...+v^{m-1}
+        v_disc = 1.0 / (1.0 + ct.i)
+        a_certain = sum(v_disc ** t for t in range(ct.m)) if ct.m > 0 else 1.0
+        alpha_rate = a / a_certain if a_certain > 1e-12 else 0.0
+
         pv_inc = G * ax_m
         pv_ben = pr.Ax * SA
-        pv_a_g = a * G * ax_t
+        pv_a_g = alpha_rate * G * ax_m  # α/ä_{m|} × G × ä^(12)
         pv_a_sa = a_sa * SA
         pv_b_acq = b_acq * G * ax_m
         pv_b_mnt = b_mnt * G * ax_m
@@ -252,7 +257,7 @@ if args.pricing and result.pricing_result is not None:
             ["", "", "", "", ""],
             ["[지출]", "", "", "", ""],
             ["급부(Ax*SA)", f"{pr.Ax:.6f}", f"{SA:,.0f}", "-", f"{pv_ben:.2f}"],
-            [f"신계약비(영보,{t_acq_pv}y)", f"{a:.4f}", f"{G:.2f}", f"{ax_t:.6f}", f"{pv_a_g:.2f}"],
+            [f"신계약비(α/ä_{{{ct.m}|}})", f"{alpha_rate:.6f}", f"{G:.2f}", f"{ax_m:.6f}", f"{pv_a_g:.2f}"],
             ["신계약비(SA)", f"{a_sa:.6f}", f"{SA:,.0f}", "-", f"{pv_a_sa:.2f}"],
             ["납입중신계약비", f"{b_acq:.4f}", f"{G:.2f}", f"{ax_m:.6f}", f"{pv_b_acq:.2f}"],
             ["유지비(영보)", f"{b_mnt:.4f}", f"{G:.2f}", f"{ax_m:.6f}", f"{pv_b_mnt:.2f}"],
