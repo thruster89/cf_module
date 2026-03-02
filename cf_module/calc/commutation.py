@@ -814,24 +814,28 @@ def calc_gross_premium(
     ax_m = _woolhouse_annuity(table, m, pay_freq)
     ax_n = _woolhouse_annuity(table, n, pay_freq)
 
+    # 확정연금 ä_{m|} = 1 + v + v^2 + ... + v^{m-1} — α 비율 환산용
+    v = 1.0 / (1.0 + table.i)
+    a_certain_m = sum(v ** t for t in range(m)) if m > 0 else 1.0
+
     logger.debug("[COMM-GP] 사업비율: α=%.4f, β_acqs=%.4f, β_mnt=%.4f, γ=%.4f, δ=%.4f",
                  alpha, beta_acqs, beta_mnt, gamma, delta)
     logger.debug("[COMM-GP] α_sa=%.6f, K=%.0f, β_afpay=%.4f", alpha_sa, K, beta_afpay)
-    logger.debug("[COMM-GP] pay_freq=%d, ax_m=%.10f, ax_n=%.10f",
-                 pay_freq, ax_m, ax_n)
+    logger.debug("[COMM-GP] pay_freq=%d, ax_m=%.10f, ax_n=%.10f, a_certain_m=%.10f",
+                 pay_freq, ax_m, ax_n, a_certain_m)
 
     # numerator = SA × (Ax + α_sa) + K × ä^(m)_{x:m}
     numerator = sum_assured * (Ax + alpha_sa) + K * ax_m
 
     # denominator
-    # α(초년도 신계약비)는 1회성 → PV = α × G
-    # 납입기간 동안 균등 회수하므로 pricing PV는 α 그대로
+    # α를 확정연금 ä_{m|}로 나눠 연간 비율로 환산 후 괄호 안에 포함
+    alpha_rate = alpha / a_certain_m if a_certain_m > 1e-12 else 0.0
     denominator = (
-        ax_m * (1.0 - beta_acqs - beta_mnt - gamma - delta)
-        - alpha
+        ax_m * (1.0 - alpha_rate - beta_acqs - beta_mnt - gamma - delta)
         - beta_afpay * (ax_n - ax_m)
     )
 
+    logger.debug("[COMM-GP] alpha_rate=alpha/a_certain=%.10f", alpha_rate)
     logger.debug("[COMM-GP] numerator=%.6f, denominator=%.10f", numerator, denominator)
 
     if abs(denominator) < 1e-12:

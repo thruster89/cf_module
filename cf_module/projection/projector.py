@@ -769,29 +769,23 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
         alpha = ee.fryy_gprem_acqs_rt
         beta_acqs = ee.inpay_gprem_acqs_rt
         beta_mnt = ee.inpay_gprem_mnt_rt
-        gamma = ee.inpay_gprem_colm_rt
+        gamma = ee.inpay_gprem_colm_rt if ee.inpay_gprem_colm_rt != 0.0 else 0.02
         delta = ee.inpay_gprem_loss_svyexp_rt
         alpha_sa = ee.fryy_join_amt_acqs_rt
         K = ee.inpay_fxamt_mntexp
         beta_afpay = ee.afpay_gprem_mnt_rt
 
         ax12_m = _woolhouse_annuity(ct, m, pr.pay_freq)
-        ax12_t_acq = _woolhouse_annuity(ct, t_acq, pr.pay_freq)
         ax12_n = _woolhouse_annuity(ct, n, pr.pay_freq)
+        # 확정연금 ä_{m|} = 1 + v + ... + v^{m-1} — α 비율 환산용
+        v_ = 1.0 / (1.0 + ct.i)
+        a_certain_m = sum(v_ ** t for t in range(m)) if m > 0 else 1.0
+        alpha_rate = alpha / a_certain_m if a_certain_m > 1e-12 else 0.0
 
-        SA = pr.Ax * 0  # placeholder — 실제 SA는 summary에서
-        # SA 역산: numerator = SA*(Ax+alpha_sa) + K*ax12_m, G = num/denom
-        # → SA = (G*denom - K*ax12_m) / (Ax+alpha_sa)  — 복잡하므로 직접 계산
-        numer = pr.gross_premium_annual * (
-            ax12_m * (1.0 - beta_acqs - beta_mnt - gamma - delta)
-            - alpha * ax12_t_acq
-            - beta_afpay * (ax12_n - ax12_m)
-        )
-        # numer == SA*(Ax+alpha_sa) + K*ax12_m 이므로 SA 역산 가능
-        denom_part1 = ax12_m * (1.0 - beta_acqs - beta_mnt - gamma - delta)
-        denom_part2 = alpha * ax12_t_acq
+        denom_factor = 1.0 - alpha_rate - beta_acqs - beta_mnt - gamma - delta
+        denom_part1 = ax12_m * denom_factor
         denom_part3 = beta_afpay * (ax12_n - ax12_m)
-        denominator = denom_part1 - denom_part2 - denom_part3
+        denominator = denom_part1 - denom_part3
 
         gp_items = [
             "mp_id", "",
@@ -804,17 +798,16 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
             "α_sa  FRYY_JOIN_AMT_VS_ACQSEXP_RT (초년도 신계약비/가입금액)",
             "K  INPAY_FXAMT_MNTEXP (고정금액 유지비)",
             "β_afpay  AFPAY_GPREM_VS_MNTEXP_RT (납입후 유지비/영보)",
-            "", "--- Woolhouse 연금현가 ---", "",
-            "t_acq (신계약비 분산인식 기간)",
-            "ä^(12)_{x:m}  납입기간 연금현가",
-            "ä^(12)_{x:t_acq}  신계약비 분산기간 연금현가",
-            "ä^(12)_{x:n}  보장기간 연금현가",
-            "", "--- G 산출 공식 ---", "",
+            "", "--- 연금현가 ---", "",
+            "ä^(12)_{x:m}  납입기간 Woolhouse 연금현가",
+            "ä_{m|}  확정연금 (1+v+...+v^{m-1})",
+            "ä^(12)_{x:n}  보장기간 Woolhouse 연금현가",
+            "α/ä_{m|}  α 연간 비율 환산",
+            "", "--- G 산출: ä^(12)×(1-α/ä_{m|}-β-γ-δ) - β_afpay×(ä_n-ä_m) ---", "",
             "numerator = SA×(Ax+α_sa) + K×ä^(12)_{x:m}",
-            "denom_part1 = ä^(12)_{x:m}×(1-β_acqs-β_mnt-γ-δ)",
-            "denom_part2 = α×ä^(12)_{x:t_acq}",
+            "denom_part1 = ä^(12)_{x:m}×(1-α/ä_{m|}-β-γ-δ)",
             "denom_part3 = β_afpay×(ä^(12)_{x:n}-ä^(12)_{x:m})",
-            "denominator = part1 - part2 - part3",
+            "denominator = part1 - part3",
             "", "--- 결과 ---", "",
             "G_annual (영업보험료/연)",
             "G_monthly (영업보험료/월)",
@@ -826,9 +819,9 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
             "", "",
             alpha, beta_acqs, beta_mnt, gamma, delta, alpha_sa, K, beta_afpay,
             "", "", "",
-            t_acq, ax12_m, ax12_t_acq, ax12_n,
+            ax12_m, a_certain_m, ax12_n, alpha_rate,
             "", "", "",
-            numer, denom_part1, denom_part2, denom_part3, denominator,
+            pr.gross_premium_annual * denominator, denom_part1, denom_part3, denominator,
             "", "", "",
             pr.gross_premium_annual, pr.gross_premium_monthly,
             pr.net_premium_annual, pr.loading_ratio,
@@ -877,7 +870,7 @@ def _dump_debug_csv_pricing(output_dir: str, mp: ModelPointSet, pricing_result, 
             "Mx": ct.Mx[t],
             # 연금현가 (t 시점, 연 단위)
             "remain_pay": remain_pay,
-            "ax_annual_t": ax_ann_t,
+            "Nx-Nx+t": ax_ann_t,
             # PV & V(t)
             "Ax_t": Ax_t,
             "benefit_PV": ben_pv,
