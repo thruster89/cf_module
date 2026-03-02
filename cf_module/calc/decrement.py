@@ -41,9 +41,11 @@ class DecrementResult:
         wx_monthly: 월간 해약률
         dx_monthly: 월간 총 탈퇴율 (사망+해약)
         tpx: 기시 생존확률 (t시점 초 기준)
-        d_death: 사망 탈퇴자 비율
+        d_death: 사망 탈퇴자 비율 (= d_rsvamt + d_bnft, 호환성 유지)
         d_lapse: 해약 탈퇴자 비율
         d_survive: 생존자 비율 (기말)
+        d_rsvamt: CTR 준비금사망탈퇴자 (tpx_bot * Σ dedup rates where rsvamt_yn=1)
+        d_bnft: CTR 급부탈퇴자 (tpx_bot * Σ dedup rates where bnft_yn=1)
         qx_be_by_risk: (n_steps, n_risks) 위험률코드별 BE 월간위험률
         rsk_rt_cd: (n_risks,) 위험률코드 목록
         mm_trf_way_cd: (n_risks,) 월변환방식
@@ -58,12 +60,25 @@ class DecrementResult:
     d_death: np.ndarray
     d_lapse: np.ndarray
     d_survive: np.ndarray
+    # CTR 세분화 (d_death = d_rsvamt + d_bnft)
+    d_rsvamt: Optional[np.ndarray] = None             # CTR 준비금사망탈퇴자
+    d_bnft: Optional[np.ndarray] = None               # CTR 급부탈퇴자
     qx_be_by_risk: Optional[np.ndarray] = None      # (n_steps, n_risks) BE 월간위험률
     rsk_rt_cd: Optional[np.ndarray] = None            # (n_risks,) 위험률코드
     mm_trf_way_cd: Optional[np.ndarray] = None        # (n_risks,) 월변환방식
     skew: Optional[np.ndarray] = None                 # (n_steps,) 스큐
     qx_raw_by_risk: Optional[np.ndarray] = None       # (n_steps, n_risks) 원수위험률 (BE 적용 전)
     qx_be_annual_by_risk: Optional[np.ndarray] = None # (n_steps, n_risks) BE 연간위험률 (월변환 전)
+    # PAY (납입자) 관련 필드
+    pay_tpx: Optional[np.ndarray] = None              # PAY EOT survivors
+    pay_d_rsvamt: Optional[np.ndarray] = None          # PAY 준비금탈퇴자
+    pay_d_bnft: Optional[np.ndarray] = None            # PAY 급부탈퇴자
+    pay_d_pyexsp: Optional[np.ndarray] = None          # PAY 납입면제탈퇴자
+    pay_d_lapse: Optional[np.ndarray] = None           # PAY lapse exits (BOT*wx)
+    pay_d_survive: Optional[np.ndarray] = None         # PAY survivors
+    pay_qx_monthly: Optional[np.ndarray] = None        # PAY dedup exit rate sum
+    pay_dx_monthly: Optional[np.ndarray] = None        # PAY total exit rate
+    pay_qx_be_by_risk: Optional[np.ndarray] = None     # PAY dedup rates per code
 
 
 def build_decrement(
@@ -157,34 +172,48 @@ def build_decrement(
     wx_monthly = np.where(timing.is_in_force, wx_monthly, 0.0)
 
     # -- [4] 중복제거 위험률 산출 --
+    d_rsvamt = d_bnft = None
+    pay_tpx = pay_d_lapse = pay_d_survive = None
+    pay_d_rsvamt = pay_d_bnft = pay_d_pyexsp = None
+    pay_qx_monthly_arr = pay_dx_monthly_arr = pay_qx_be_by_risk = None
+
     if use_db_mode:
         logger.debug("[DEC] -- [4] 중복제거 위험률 산출 --")
         mort = assumptions.mortality
 
-        # 탈퇴 위험률 플래그: RSVAMT_DEFRY_YN=1 또는 BNFT_DRPO_YN=1
+        # 탈퇴 위험률 플래그
         rsvamt_yn = mort.rsvamt_defry_yn if mort.rsvamt_defry_yn is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
         bnft_yn = mort.bnft_drpo_yn if mort.bnft_drpo_yn is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
-        is_exit = ((rsvamt_yn == 1) | (bnft_yn == 1)).astype(int)
+        pyexsp_yn = mort.pyexsp_drpo_yn if mort.pyexsp_drpo_yn is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
+        is_exit_ctr = ((rsvamt_yn == 1) | (bnft_yn == 1)).astype(int)
+        is_exit_pay = ((rsvamt_yn == 1) | (bnft_yn == 1) | (pyexsp_yn == 1)).astype(int)
 
         dead_rt_dvcd = mort.dead_rt_dvcd if mort.dead_rt_dvcd is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
         rsk_grp_no = mort.rsk_grp_no if mort.rsk_grp_no is not None else np.zeros(len(rsk_rt_cd_arr), dtype=int)
 
-        logger.debug("[DEC] 탈퇴대상: is_exit=%s (RSVAMT=%s, BNFT=%s)",
-                     is_exit.tolist(), rsvamt_yn.tolist(), bnft_yn.tolist())
+        logger.debug("[DEC] 탈퇴대상: CTR is_exit=%s, PAY is_exit=%s",
+                     is_exit_ctr.tolist(), is_exit_pay.tolist())
+        logger.debug("[DEC]   RSVAMT=%s, BNFT=%s, PYEXSP=%s",
+                     rsvamt_yn.tolist(), bnft_yn.tolist(), pyexsp_yn.tolist())
         logger.debug("[DEC] dead_rt_dvcd=%s, rsk_grp_no=%s",
                      dead_rt_dvcd.tolist(), rsk_grp_no.tolist())
 
-        # 중복제거 (단건 i=0 기준)
+        # 중복제거 전 원본 보존 (PAY에서 재사용)
+        qx_be_by_risk_orig = qx_be_by_risk.copy()
+        wx_monthly_orig_1d = wx_monthly[0, :].copy()
+
+        # [4-1] CTR 중복제거 (단건 i=0 기준)
+        logger.debug("[DEC] -- [4-1] CTR 중복제거 --")
         wx_deduped_1d, qx_deduped_by_risk = _calc_dedup_rates(
-            wx_monthly[0, :],        # (n_steps,)
-            qx_be_by_risk,           # (n_steps, n_risks)
+            wx_monthly_orig_1d,
+            qx_be_by_risk_orig,
             dead_rt_dvcd,
             rsk_grp_no,
-            is_exit,
+            is_exit_ctr,
         )
 
         # qx_monthly: 탈퇴 대상 코드의 중복제거 합계
-        qx_total_1d = np.sum(qx_deduped_by_risk[:, is_exit == 1], axis=1)  # (n_steps,)
+        qx_total_1d = np.sum(qx_deduped_by_risk[:, is_exit_ctr == 1], axis=1)  # (n_steps,)
         qx_monthly = np.tile(qx_total_1d, (n, 1))
         qx_monthly = np.clip(qx_monthly, 0.0, 1.0)
 
@@ -197,6 +226,77 @@ def build_decrement(
 
         # qx_be_by_risk도 중복제거 버전으로 갱신
         qx_be_by_risk = qx_deduped_by_risk
+
+        # CTR 세분화: rsvamt_yn / bnft_yn별 중복제거 합산율
+        rsvamt_idx = np.where(rsvamt_yn == 1)[0]
+        bnft_idx = np.where(bnft_yn == 1)[0]
+        ctr_rsvamt_rt = np.sum(qx_deduped_by_risk[:, rsvamt_idx], axis=1) if len(rsvamt_idx) > 0 else np.zeros(s)
+        ctr_bnft_rt = np.sum(qx_deduped_by_risk[:, bnft_idx], axis=1) if len(bnft_idx) > 0 else np.zeros(s)
+
+        # [4-2] PAY 중복제거 (PYEXSP 추가)
+        logger.debug("[DEC] -- [4-2] PAY 중복제거 --")
+        pay_wx_deduped_1d, pay_qx_deduped_by_risk = _calc_dedup_rates(
+            wx_monthly_orig_1d,
+            qx_be_by_risk_orig,
+            dead_rt_dvcd,
+            rsk_grp_no,
+            is_exit_pay,
+        )
+        pay_qx_be_by_risk = pay_qx_deduped_by_risk
+
+        # PAY qx_monthly: PAY 탈퇴 대상 코드의 중복제거 합계
+        pay_qx_total_1d = np.sum(pay_qx_deduped_by_risk[:, is_exit_pay == 1], axis=1)
+        pay_qx_monthly_2d = np.tile(pay_qx_total_1d, (n, 1))
+        pay_qx_monthly_2d = np.clip(pay_qx_monthly_2d, 0.0, 1.0)
+        pay_qx_monthly_2d = np.where(timing.is_in_force, pay_qx_monthly_2d, 0.0)
+
+        # PAY wx_monthly: 중복제거 후
+        pay_wx_monthly_2d = np.tile(pay_wx_deduped_1d, (n, 1))
+        pay_wx_monthly_2d = np.where(timing.is_in_force, pay_wx_monthly_2d, 0.0)
+
+        # PAY 세분화: rsvamt / bnft / pyexsp_only별 중복제거 합산율
+        pyexsp_only_idx = np.where((pyexsp_yn == 1) & (rsvamt_yn != 1) & (bnft_yn != 1))[0]
+        pay_rsvamt_rt = np.sum(pay_qx_deduped_by_risk[:, rsvamt_idx], axis=1) if len(rsvamt_idx) > 0 else np.zeros(s)
+        pay_bnft_rt = np.sum(pay_qx_deduped_by_risk[:, bnft_idx], axis=1) if len(bnft_idx) > 0 else np.zeros(s)
+        pay_pyexsp_rt = np.sum(pay_qx_deduped_by_risk[:, pyexsp_only_idx], axis=1) if len(pyexsp_only_idx) > 0 else np.zeros(s)
+
+        # PAY dx, tpx, d_lapse, d_survive
+        pay_dx_monthly_2d = np.clip(pay_qx_monthly_2d + pay_wx_monthly_2d, 0.0, 1.0)
+        pay_survive_monthly = 1.0 - pay_dx_monthly_2d
+        pay_tpx = np.ones((n, s), dtype=np.float64)
+        if s > 1:
+            pay_tpx[:, 1:] = np.cumprod(pay_survive_monthly[:, 1:], axis=1)
+        pay_tpx_bot = np.ones((n, s), dtype=np.float64)
+        if s > 1:
+            pay_tpx_bot[:, 1:] = pay_tpx[:, :-1]
+        pay_d_lapse = pay_tpx_bot * pay_wx_monthly_2d
+        pay_d_survive = pay_tpx_bot * pay_survive_monthly
+
+        # PAY 세분화 탈퇴자
+        pay_d_rsvamt = pay_tpx_bot * np.tile(pay_rsvamt_rt, (n, 1))
+        pay_d_bnft = pay_tpx_bot * np.tile(pay_bnft_rt, (n, 1))
+        pay_d_pyexsp = pay_tpx_bot * np.tile(pay_pyexsp_rt, (n, 1))
+
+        pay_qx_monthly_arr = pay_qx_monthly_2d
+        pay_dx_monthly_arr = pay_dx_monthly_2d
+
+        # PAY 로그
+        show_pay = min(s, 4)
+        logger.debug("[DEC]")
+        logger.debug("[DEC] --- PAY t별 계산 흐름 (i=0, t=0~%d) ---", show_pay - 1)
+        logger.debug("[DEC]   %-4s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s  %-12s",
+                     "t", "pay_qx", "pay_wx", "pay_dx", "pay_tpx_bot", "pay_tpx",
+                     "pay_d_rsv", "pay_d_bnf", "pay_d_pyx", "pay_d_lps", "pay_d_srv")
+        for t in range(show_pay):
+            logger.debug(
+                "[DEC]   %-4d  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f  %-12.8f",
+                t, pay_qx_monthly_2d[0, t], pay_wx_monthly_2d[0, t], pay_dx_monthly_2d[0, t],
+                pay_tpx_bot[0, t], pay_tpx[0, t],
+                pay_d_rsvamt[0, t], pay_d_bnft[0, t], pay_d_pyexsp[0, t],
+                pay_d_lapse[0, t], pay_d_survive[0, t],
+            )
+        if s > show_pay:
+            logger.debug("[DEC]   ... (이하 %d시점 생략)", s - show_pay)
     else:
         # 스텁 모드: 기존 로직
         if not use_db_mode:
@@ -226,6 +326,11 @@ def build_decrement(
     d_lapse = tpx_bot * wx_monthly
     d_survive = tpx_bot * survive_monthly
 
+    # CTR 세분화 탈퇴자 (DB 모드에서만)
+    if use_db_mode:
+        d_rsvamt = tpx_bot * np.tile(ctr_rsvamt_rt, (n, 1))
+        d_bnft = tpx_bot * np.tile(ctr_bnft_rt, (n, 1))
+
     # t=0~3 시점별 계산 흐름 요약
     show = min(s, 4)
     logger.debug("[DEC]")
@@ -252,12 +357,23 @@ def build_decrement(
         d_death=d_death,
         d_lapse=d_lapse,
         d_survive=d_survive,
+        d_rsvamt=d_rsvamt,
+        d_bnft=d_bnft,
         qx_be_by_risk=qx_be_by_risk,
         rsk_rt_cd=rsk_rt_cd_arr,
         mm_trf_way_cd=mm_trf_arr,
         skew=skew_arr,
         qx_raw_by_risk=qx_raw_by_risk,
         qx_be_annual_by_risk=qx_be_annual_by_risk,
+        pay_tpx=pay_tpx,
+        pay_d_rsvamt=pay_d_rsvamt,
+        pay_d_bnft=pay_d_bnft,
+        pay_d_pyexsp=pay_d_pyexsp,
+        pay_d_lapse=pay_d_lapse,
+        pay_d_survive=pay_d_survive,
+        pay_qx_monthly=pay_qx_monthly_arr,
+        pay_dx_monthly=pay_dx_monthly_arr,
+        pay_qx_be_by_risk=pay_qx_be_by_risk,
     )
 
 
