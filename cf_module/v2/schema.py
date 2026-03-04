@@ -61,8 +61,13 @@ CREATE INDEX IF NOT EXISTS idx_contract_prod
 -- B. 위험률 차원 (Risk Dimension)
 -- ============================================================
 
+-- risk_cd는 variant key: 'base_cd^div1^div2^...' 형태
+-- 예: '111018^M^1' (위험률코드^성별^상해급수)
+-- 같은 base_risk_cd라도 구분자 조합마다 별도 행 (율 테이블이 다르므로)
+-- base_risk_cd: 원본 위험률코드 (추적/디버깅용)
 CREATE TABLE IF NOT EXISTS dim_risk (
-    risk_cd       VARCHAR PRIMARY KEY,
+    risk_cd       VARCHAR PRIMARY KEY,   -- variant key (base^div1^div2^...)
+    base_risk_cd  VARCHAR NOT NULL,      -- 원본 위험률코드 (예: '111018')
     risk_name     VARCHAR,
     chr_cd        VARCHAR NOT NULL,      -- 'S'(단일률) / 'A'(연령별)
     is_death      BOOLEAN NOT NULL,      -- true=사망위험, false=비사망
@@ -70,6 +75,9 @@ CREATE TABLE IF NOT EXISTS dim_risk (
     mm_trf_way_cd SMALLINT DEFAULT 1,    -- 월변환방식: 1=1-(1-q)^(1/12), 2=q/12
     revi_ym       VARCHAR                -- 적용 리비전 년월
 );
+
+CREATE INDEX IF NOT EXISTS idx_risk_base
+    ON dim_risk(base_risk_cd);
 
 
 -- ============================================================

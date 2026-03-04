@@ -13,13 +13,61 @@ ETL: Legacy DB(VSOLN2.vdb) → v2 DuckDB 스키마 변환
 """
 
 import sqlite3
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 import duckdb
 import numpy as np
 import pandas as pd
 
 from cf_module.v2.schema import create_schema
+
+# RSK_RT_DIV_VAL_DEF_CD → ASSM_DIV_VAL 인덱스 매핑
+# IR_RSKRT_CHR의 DEF_CD가 계약의 어느 ASSM_DIV_VAL 슬롯에 매핑되는지 정의
+_DEF_CD_TO_ASSM_IDX: Dict[str, int] = {
+    "49": 0,   # 성별 → ASSM_DIV_VAL1
+    "21": 1,   # 직업분류 → ASSM_DIV_VAL2
+    "22": 2,   # 위험분류 → ASSM_DIV_VAL3
+    "03": 3,   # 담보종류 → ASSM_DIV_VAL4
+    "70": 4,   # 특별특약 → ASSM_DIV_VAL5
+    "71": 5,   # 보험료부과 → ASSM_DIV_VAL6
+}
+
+
+def _make_variant_key(base_risk_cd: str, mapped_vals: List[str]) -> str:
+    """Variant key 생성: 'base_cd^val1^val2^...' (trailing empty 제거).
+
+    예: _make_variant_key("111018", ["M", "01", ""]) → "111018^M^01"
+        _make_variant_key("111018", []) → "111018"
+    """
+    parts = [str(base_risk_cd).strip()]
+    for v in mapped_vals:
+        s = str(v).strip() if v is not None and str(v).strip() not in ("None", "nan", "NaN") else ""
+        parts.append(s)
+    # trailing empty 제거
+    while len(parts) > 1 and parts[-1] == "":
+        parts.pop()
+    return "^".join(parts)
+
+
+def _map_def_cd_to_vals(
+    def_cds: List[Optional[str]],
+    assm_div_vals: List[Optional[str]],
+) -> List[str]:
+    """DEF_CD 슬롯을 ASSM_DIV_VAL로 매핑.
+
+    IR_RSKRT_CHR.RSK_RT_DIV_VAL_DEF_CD1~10 → 계약의 ASSM_DIV_VAL1~6 선택.
+    """
+    mapped = []
+    for def_cd in def_cds:
+        if def_cd is None or str(def_cd).strip() in ("", "None", "nan"):
+            continue
+        idx = _DEF_CD_TO_ASSM_IDX.get(str(def_cd).strip())
+        if idx is not None and idx < len(assm_div_vals):
+            v = assm_div_vals[idx]
+            mapped.append(str(v).strip() if v is not None and str(v).strip() not in ("None", "nan") else "")
+        else:
+            mapped.append("")
+    return mapped
 
 
 def migrate_legacy_db(
@@ -87,34 +135,156 @@ def _migrate_risks(
     idno_end: Optional[int],
     assm_ym: str,
 ):
-    """위험률 차원 테이블: IR_RSKRT_CHR + IP_R_RSKRT_C 통합."""
-    where_clause = _build_idno_where("i", infrc_seq, idno_start, idno_end)
+    """위험률 차원 테이블: variant key 기반 마이그레이션.
 
-    v2.execute(f"""
-        INSERT OR IGNORE INTO dim_risk (
-            risk_cd, risk_name, chr_cd, is_death, risk_group,
-            mm_trf_way_cd, revi_ym
-        )
+    variant key = base_risk_cd^div_val1^div_val2^...
+    - IR_RSKRT_CHR의 RSK_RT_DIV_VAL_DEF_CD로 구분자 정의 파악
+    - 계약의 ASSM_DIV_VAL에서 해당 구분자 값 추출
+    - 조합하여 유니크한 variant key 생성
+    """
+    where_cov = _build_idno_where("cov", infrc_seq, idno_start, idno_end)
+
+    # 1. IR_RSKRT_CHR: 위험률 특성 + DEF_CD 정의
+    def_cd_select = ", ".join(
+        [f"chr.RSK_RT_DIV_VAL_DEF_CD{i}" for i in range(1, 11)]
+    )
+    try:
+        df_chr = v2.execute(f"""
+            SELECT DISTINCT
+                chr.RSK_RT_CD,
+                chr.RSK_RT_NM,
+                chr.RSK_RT_CHR_CD,
+                CAST(chr.DEAD_RT_DVCD AS VARCHAR) AS DEAD_RT_DVCD,
+                COALESCE(CAST(chr.MM_TRF_WAY_CD AS INTEGER), 1) AS MM_TRF_WAY_CD,
+                chr.REVI_YM,
+                {def_cd_select}
+            FROM legacy.IR_RSKRT_CHR chr
+            WHERE chr.RSK_RT_CD IN (
+                SELECT DISTINCT RSK_RT_CD
+                FROM legacy.IP_R_COV_RSKRT_C cov
+                WHERE {where_cov}
+            )
+        """).fetchdf()
+        has_def_cd = True
+    except Exception:
+        # DEF_CD 컬럼이 없는 legacy DB → base key 폴백
+        df_chr = v2.execute(f"""
+            SELECT DISTINCT
+                chr.RSK_RT_CD,
+                chr.RSK_RT_NM,
+                chr.RSK_RT_CHR_CD,
+                CAST(chr.DEAD_RT_DVCD AS VARCHAR) AS DEAD_RT_DVCD,
+                COALESCE(CAST(chr.MM_TRF_WAY_CD AS INTEGER), 1) AS MM_TRF_WAY_CD,
+                chr.REVI_YM
+            FROM legacy.IR_RSKRT_CHR chr
+            WHERE chr.RSK_RT_CD IN (
+                SELECT DISTINCT RSK_RT_CD
+                FROM legacy.IP_R_COV_RSKRT_C cov
+                WHERE {where_cov}
+            )
+        """).fetchdf()
+        has_def_cd = False
+
+    if df_chr.empty:
+        return
+
+    # 2. 위험그룹 매핑
+    df_grp = v2.execute(f"""
+        SELECT DISTINCT RSK_RT_CD, RSK_GRP_NO
+        FROM legacy.IP_R_RSKRT_C
+        WHERE INFRC_SEQ = {infrc_seq}
+    """).fetchdf()
+    grp_map = dict(zip(
+        df_grp["RSK_RT_CD"].astype(str),
+        df_grp["RSK_GRP_NO"].astype(str),
+    ))
+
+    if not has_def_cd:
+        # DEF_CD 없음 → variant key = base key
+        rows = []
+        for _, r in df_chr.iterrows():
+            base_cd = str(r["RSK_RT_CD"])
+            rows.append({
+                "risk_cd": base_cd,
+                "base_risk_cd": base_cd,
+                "risk_name": r["RSK_RT_NM"],
+                "chr_cd": r["RSK_RT_CHR_CD"],
+                "is_death": str(r["DEAD_RT_DVCD"]) == "0",
+                "risk_group": grp_map.get(base_cd, "0"),
+                "mm_trf_way_cd": int(r["MM_TRF_WAY_CD"]),
+                "revi_ym": r["REVI_YM"],
+            })
+        risk_df = pd.DataFrame(rows)
+        v2.execute("INSERT OR IGNORE INTO dim_risk SELECT * FROM risk_df")
+        return
+
+    # 3. 계약별 ASSM_DIV_VAL 추출 (DISTINCT per risk_cd)
+    assm_val_select = ", ".join(
+        [f"i.ASSM_DIV_VAL{i}" for i in range(1, 7)]
+    )
+    df_assm = v2.execute(f"""
         SELECT DISTINCT
-            chr.RSK_RT_CD,
-            chr.RSK_RT_NM,
-            chr.RSK_RT_CHR_CD,
-            CASE WHEN CAST(chr.DEAD_RT_DVCD AS VARCHAR) = '0' THEN true ELSE false END,
-            COALESCE(CAST(grp.RSK_GRP_NO AS VARCHAR), '0'),
-            COALESCE(CAST(chr.MM_TRF_WAY_CD AS INTEGER), 1),
-            chr.REVI_YM
-        FROM legacy.IR_RSKRT_CHR chr
-        LEFT JOIN (
-            SELECT DISTINCT RSK_RT_CD, RSK_GRP_NO
-            FROM legacy.IP_R_RSKRT_C
-            WHERE INFRC_SEQ = {infrc_seq}
-        ) grp ON chr.RSK_RT_CD = grp.RSK_RT_CD
-        WHERE chr.RSK_RT_CD IN (
-            SELECT DISTINCT RSK_RT_CD
-            FROM legacy.IP_R_RSKRT_C
-            WHERE INFRC_SEQ = {infrc_seq}
-        )
-    """)
+            cov.RSK_RT_CD,
+            {assm_val_select}
+        FROM legacy.IP_R_COV_RSKRT_C cov
+        JOIN legacy.II_INFRC i
+            ON cov.INFRC_IDNO = i.INFRC_IDNO
+            AND cov.INFRC_SEQ = i.INFRC_SEQ
+        WHERE {where_cov}
+    """).fetchdf()
+
+    # 4. Variant key 구축
+    rows = []
+    for _, chr_row in df_chr.iterrows():
+        base_cd = str(chr_row["RSK_RT_CD"])
+
+        # DEF_CD 슬롯 추출
+        def_cds = []
+        for i in range(1, 11):
+            col = f"RSK_RT_DIV_VAL_DEF_CD{i}"
+            val = chr_row.get(col)
+            def_cds.append(str(val).strip() if pd.notna(val) else None)
+
+        # 이 risk_cd에 매핑된 계약들의 ASSM_DIV_VAL 조합
+        assm_for_risk = df_assm[df_assm["RSK_RT_CD"].astype(str) == base_cd]
+
+        if assm_for_risk.empty:
+            # 매핑된 계약 없음 → base key 사용
+            rows.append({
+                "risk_cd": base_cd,
+                "base_risk_cd": base_cd,
+                "risk_name": chr_row["RSK_RT_NM"],
+                "chr_cd": chr_row["RSK_RT_CHR_CD"],
+                "is_death": str(chr_row["DEAD_RT_DVCD"]) == "0",
+                "risk_group": grp_map.get(base_cd, "0"),
+                "mm_trf_way_cd": int(chr_row["MM_TRF_WAY_CD"]),
+                "revi_ym": chr_row["REVI_YM"],
+            })
+            continue
+
+        # DISTINCT ASSM_DIV_VAL 조합별로 variant key 생성
+        assm_cols = [f"ASSM_DIV_VAL{i}" for i in range(1, 7)]
+        for _, assm_row in assm_for_risk.drop_duplicates(
+            subset=assm_cols
+        ).iterrows():
+            assm_vals = [assm_row.get(c) for c in assm_cols]
+            mapped = _map_def_cd_to_vals(def_cds, assm_vals)
+            variant_key = _make_variant_key(base_cd, mapped)
+
+            rows.append({
+                "risk_cd": variant_key,
+                "base_risk_cd": base_cd,
+                "risk_name": chr_row["RSK_RT_NM"],
+                "chr_cd": chr_row["RSK_RT_CHR_CD"],
+                "is_death": str(chr_row["DEAD_RT_DVCD"]) == "0",
+                "risk_group": grp_map.get(base_cd, "0"),
+                "mm_trf_way_cd": int(chr_row["MM_TRF_WAY_CD"]),
+                "revi_ym": chr_row["REVI_YM"],
+            })
+
+    if rows:
+        risk_df = pd.DataFrame(rows).drop_duplicates(subset=["risk_cd"])
+        v2.execute("INSERT OR IGNORE INTO dim_risk SELECT * FROM risk_df")
 
 
 def _migrate_contracts(
@@ -194,27 +364,101 @@ def _migrate_contract_risk_map(
     idno_start: Optional[int],
     idno_end: Optional[int],
 ):
-    """계약-위험률 매핑: 3개 테이블을 1개로 통합."""
-    where_clause = _build_idno_where("cov", infrc_seq, idno_start, idno_end)
+    """계약-위험률 매핑: variant key 기반 통합.
 
-    v2.execute(f"""
-        INSERT OR IGNORE INTO map_contract_risk (
-            contract_id, risk_cd, is_exit_rsv, is_exit_bnft, is_exit_pay, is_bnft_risk
-        )
-        SELECT
-            cov.INFRC_IDNO,
-            cov.RSK_RT_CD,
-            COALESCE(cov.RSVAMT_DEFRY_DRPO_RSKRT_YN = 'Y', false),
-            COALESCE(bnft.BNFT_DRPO_RSKRT_YN = 'Y', false),
-            COALESCE(cov.PYEXSP_DRPO_RSKRT_YN = 'Y', false),
-            COALESCE(bnft.BNFT_RSKRT_YN = 'Y', false)
-        FROM legacy.IP_R_COV_RSKRT_C cov
-        LEFT JOIN legacy.IP_R_BNFT_RSKRT_C bnft
-            ON cov.INFRC_IDNO = bnft.INFRC_IDNO
-            AND cov.RSK_RT_CD = bnft.RSK_RT_CD
-            AND cov.INFRC_SEQ = bnft.INFRC_SEQ
-        WHERE {where_clause}
-    """)
+    계약의 ASSM_DIV_VAL + 위험률의 DEF_CD로 variant key를 구축하여
+    map_contract_risk.risk_cd에 저장한다.
+    """
+    where_cov = _build_idno_where("cov", infrc_seq, idno_start, idno_end)
+
+    # 1. 원본 매핑 + 계약 ASSM_DIV_VAL + exit 플래그
+    assm_val_select = ", ".join(
+        [f"i.ASSM_DIV_VAL{i}" for i in range(1, 7)]
+    )
+    try:
+        df = v2.execute(f"""
+            SELECT
+                cov.INFRC_IDNO AS contract_id,
+                cov.RSK_RT_CD AS base_risk_cd,
+                COALESCE(cov.RSVAMT_DEFRY_DRPO_RSKRT_YN = 'Y', false) AS is_exit_rsv,
+                COALESCE(bnft.BNFT_DRPO_RSKRT_YN = 'Y', false) AS is_exit_bnft,
+                COALESCE(cov.PYEXSP_DRPO_RSKRT_YN = 'Y', false) AS is_exit_pay,
+                COALESCE(bnft.BNFT_RSKRT_YN = 'Y', false) AS is_bnft_risk,
+                {assm_val_select}
+            FROM legacy.IP_R_COV_RSKRT_C cov
+            LEFT JOIN legacy.IP_R_BNFT_RSKRT_C bnft
+                ON cov.INFRC_IDNO = bnft.INFRC_IDNO
+                AND cov.RSK_RT_CD = bnft.RSK_RT_CD
+                AND cov.INFRC_SEQ = bnft.INFRC_SEQ
+            JOIN legacy.II_INFRC i
+                ON cov.INFRC_IDNO = i.INFRC_IDNO
+                AND cov.INFRC_SEQ = i.INFRC_SEQ
+            WHERE {where_cov}
+        """).fetchdf()
+    except Exception:
+        # ASSM_DIV_VAL 컬럼 접근 실패 → base key 폴백
+        df = v2.execute(f"""
+            SELECT
+                cov.INFRC_IDNO AS contract_id,
+                cov.RSK_RT_CD AS base_risk_cd,
+                COALESCE(cov.RSVAMT_DEFRY_DRPO_RSKRT_YN = 'Y', false) AS is_exit_rsv,
+                COALESCE(bnft.BNFT_DRPO_RSKRT_YN = 'Y', false) AS is_exit_bnft,
+                COALESCE(cov.PYEXSP_DRPO_RSKRT_YN = 'Y', false) AS is_exit_pay,
+                COALESCE(bnft.BNFT_RSKRT_YN = 'Y', false) AS is_bnft_risk
+            FROM legacy.IP_R_COV_RSKRT_C cov
+            LEFT JOIN legacy.IP_R_BNFT_RSKRT_C bnft
+                ON cov.INFRC_IDNO = bnft.INFRC_IDNO
+                AND cov.RSK_RT_CD = bnft.RSK_RT_CD
+                AND cov.INFRC_SEQ = bnft.INFRC_SEQ
+            WHERE {where_cov}
+        """).fetchdf()
+        if not df.empty:
+            df["risk_cd"] = df["base_risk_cd"]
+            result = df[["contract_id", "risk_cd", "is_exit_rsv",
+                         "is_exit_bnft", "is_exit_pay", "is_bnft_risk"]]
+            v2.execute("INSERT OR IGNORE INTO map_contract_risk SELECT * FROM result")
+        return
+
+    if df.empty:
+        return
+
+    # 2. DEF_CD 정의 로드 (dim_risk에 이미 저장되어 있지 않으므로 legacy에서)
+    def_cd_select = ", ".join(
+        [f"RSK_RT_DIV_VAL_DEF_CD{i}" for i in range(1, 11)]
+    )
+    try:
+        df_chr = v2.execute(f"""
+            SELECT DISTINCT RSK_RT_CD, {def_cd_select}
+            FROM legacy.IR_RSKRT_CHR
+        """).fetchdf()
+        def_cd_map: Dict[str, List[Optional[str]]] = {}
+        for _, row in df_chr.iterrows():
+            base_cd = str(row["RSK_RT_CD"])
+            defs = [row.get(f"RSK_RT_DIV_VAL_DEF_CD{i}") for i in range(1, 11)]
+            def_cd_map[base_cd] = [
+                str(d).strip() if pd.notna(d) else None for d in defs
+            ]
+    except Exception:
+        def_cd_map = {}
+
+    # 3. Variant key 구축
+    risk_cds = []
+    for _, row in df.iterrows():
+        base_cd = str(row["base_risk_cd"])
+        def_cds = def_cd_map.get(base_cd, [])
+
+        if not def_cds:
+            risk_cds.append(base_cd)
+            continue
+
+        assm_vals = [row.get(f"ASSM_DIV_VAL{i}") for i in range(1, 7)]
+        mapped = _map_def_cd_to_vals(def_cds, assm_vals)
+        risk_cds.append(_make_variant_key(base_cd, mapped))
+
+    df["risk_cd"] = risk_cds
+    result = df[["contract_id", "risk_cd", "is_exit_rsv",
+                 "is_exit_bnft", "is_exit_pay", "is_bnft_risk"]]
+    v2.execute("INSERT OR IGNORE INTO map_contract_risk SELECT * FROM result")
 
 
 def _migrate_mortality_rates(
@@ -223,26 +467,86 @@ def _migrate_mortality_rates(
     idno_start: Optional[int],
     idno_end: Optional[int],
 ):
-    """위험률 값: IR_RSKRT_VAL → fact_mortality (risk_cd, age, rate)."""
-    v2.execute(f"""
-        INSERT OR IGNORE INTO fact_mortality (risk_cd, age, rate)
-        SELECT
-            val.RSK_RT_CD,
-            CASE
-                WHEN chr.RSK_RT_CHR_CD = 'S' THEN -1
-                ELSE COALESCE(CAST(val.AGE AS SMALLINT), -1)
-            END,
-            CAST(val.RSK_RT AS DOUBLE)
-        FROM legacy.IR_RSKRT_VAL val
-        JOIN legacy.IR_RSKRT_CHR chr
-            ON val.RSK_RT_CD = chr.RSK_RT_CD
-            AND val.REVI_YM = chr.REVI_YM
-        WHERE val.RSK_RT_CD IN (
-            SELECT DISTINCT RSK_RT_CD
-            FROM legacy.IP_R_RSKRT_C
-            WHERE INFRC_SEQ = {infrc_seq}
+    """위험률 값: IR_RSKRT_VAL → fact_mortality (variant key 기반).
+
+    IR_RSKRT_VAL의 RSK_RT_DIV_VAL1~10으로 variant key를 구축.
+    rate table 측의 variant key가 contract 측과 일치하도록 매핑.
+    """
+    # 1. IR_RSKRT_VAL 전체 로드 (DIV_VAL 컬럼 포함)
+    div_val_select = ", ".join(
+        [f"val.RSK_RT_DIV_VAL{i}" for i in range(1, 11)]
+    )
+    try:
+        df = v2.execute(f"""
+            SELECT
+                val.RSK_RT_CD,
+                chr.RSK_RT_CHR_CD,
+                CASE
+                    WHEN chr.RSK_RT_CHR_CD = 'S' THEN -1
+                    ELSE COALESCE(CAST(val.AGE AS SMALLINT), -1)
+                END AS age,
+                CAST(val.RSK_RT AS DOUBLE) AS rate,
+                {div_val_select}
+            FROM legacy.IR_RSKRT_VAL val
+            JOIN legacy.IR_RSKRT_CHR chr
+                ON val.RSK_RT_CD = chr.RSK_RT_CD
+                AND val.REVI_YM = chr.REVI_YM
+            WHERE val.RSK_RT_CD IN (
+                SELECT DISTINCT RSK_RT_CD
+                FROM legacy.IP_R_RSKRT_C
+                WHERE INFRC_SEQ = {infrc_seq}
+            )
+        """).fetchdf()
+        has_div_val = True
+    except Exception:
+        # DIV_VAL 컬럼 없음 → base key 폴백
+        df = v2.execute(f"""
+            SELECT
+                val.RSK_RT_CD,
+                chr.RSK_RT_CHR_CD,
+                CASE
+                    WHEN chr.RSK_RT_CHR_CD = 'S' THEN -1
+                    ELSE COALESCE(CAST(val.AGE AS SMALLINT), -1)
+                END AS age,
+                CAST(val.RSK_RT AS DOUBLE) AS rate
+            FROM legacy.IR_RSKRT_VAL val
+            JOIN legacy.IR_RSKRT_CHR chr
+                ON val.RSK_RT_CD = chr.RSK_RT_CD
+                AND val.REVI_YM = chr.REVI_YM
+            WHERE val.RSK_RT_CD IN (
+                SELECT DISTINCT RSK_RT_CD
+                FROM legacy.IP_R_RSKRT_C
+                WHERE INFRC_SEQ = {infrc_seq}
+            )
+        """).fetchdf()
+        has_div_val = False
+
+    if df.empty:
+        return
+
+    if not has_div_val:
+        # base key 그대로 사용
+        result = df[["RSK_RT_CD", "age", "rate"]].rename(
+            columns={"RSK_RT_CD": "risk_cd"}
         )
-    """)
+        v2.execute("INSERT OR IGNORE INTO fact_mortality SELECT * FROM result")
+        return
+
+    # 2. Variant key 구축 (rate table 측: RSK_RT_DIV_VAL 직접 사용)
+    risk_cds = []
+    for _, row in df.iterrows():
+        base_cd = str(row["RSK_RT_CD"])
+        div_vals = []
+        for i in range(1, 11):
+            col = f"RSK_RT_DIV_VAL{i}"
+            v = row.get(col)
+            s = str(v).strip() if pd.notna(v) and str(v).strip() not in ("None", "nan", "NaN") else ""
+            div_vals.append(s)
+        risk_cds.append(_make_variant_key(base_cd, div_vals))
+
+    df["risk_cd"] = risk_cds
+    result = df[["risk_cd", "age", "rate"]]
+    v2.execute("INSERT OR IGNORE INTO fact_mortality SELECT * FROM result")
 
 
 def _migrate_lapse_rates(v2: duckdb.DuckDBPyConnection):
